@@ -117,14 +117,39 @@
     <div class="files" role="tablist" aria-label="Files"></div>
     <div class="editor">
       <div class="editor-bar"><span class="fname"></span><span class="saved" role="status"></span><button class="ghost small" type="button" data-bench="save">Save<kbd>${/Mac/.test(navigator.platform) ? '⌘' : 'Ctrl+'}S</kbd></button></div>
-      <textarea spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off" aria-label="File contents"></textarea>
+      <div class="code-host"></div>
     </div>
     <form class="cmd"><span class="prompt" aria-hidden="true">$</span><input name="cmd" autocomplete="off" spellcheck="false" placeholder="Type a command and press Enter" aria-label="Command to run in your practice folder"><button class="btn small" type="submit">Run</button></form>
     <pre class="cmd-out" hidden></pre>`
   const $b = sel => bench.querySelector(sel)
-  const editor = $b('textarea')
-  const b = { dir: null, files: [], path: null, saved: '', busy: false }
+  const editor = window.TeachMeEditor.create($b('.code-host'), { onChange: () => benchState(), onSave: () => save() })
+  const b = { dir: null, files: [], path: null, saved: '', busy: false, errors: [], history: [], at: 0, draft: '' }
   const dirty = () => b.path !== null && editor.value !== b.saved
+
+  // File and line references in command output: stats.py:12, src/main.rs:12:5, File "/x/stats.py", line 12
+  const ref = quote => new RegExp(String.raw`([\w./\\-]+\.[A-Za-z]\w*)(?:${quote}, line (\d+)|:(\d+)(?::\d+)?)`, 'g')
+  // The longest file name that ends the path: lib/utils.py, not utils.py
+  const fileOf = p => b.files.filter(f => p === f || p.endsWith(`/${f}`)).sort((x, y) => y.length - x.length)[0]
+  const linked = html => html.replace(ref('&quot;'), (all, p, py, n) => {
+    const file = fileOf(p)
+    return file ? `<button type="button" class="jump" data-jump="${esc(file)}" data-line="${py ?? n}" title="Open ${esc(file)} at line ${py ?? n}">${all}</button>` : all
+  })
+  // Each reference becomes an error on its line: the message on the same line, else Python's last line, else the error above it
+  function errorsIn(out) {
+    const lines = out.split('\n')
+    const isErr = l => OUT_ERR.test(l) && !/^(Traceback|\s+File ")/.test(l)
+    const last = lines.findLast(isErr)
+    let above
+    return lines.flatMap(l => {
+      const found = [...l.matchAll(ref('"'))].map(m => {
+        const rest = l.slice(m.index + m[0].length).replace(/^[:\s]+/, '')
+        return { file: fileOf(m[1]), line: Number(m[2] ?? m[3]), message: ((m[2] ? last : rest || above) || 'The error is here').trim() }
+      })
+      if (isErr(l)) above = l
+      return found
+    }).filter(e => e.file)
+  }
+  const markErrors = () => editor.mark(b.errors.filter(e => e.file === b.path))
 
   async function api(op, more = {}) {
     const r = await fetch('/api/work', { method: 'POST', headers: { 'content-type': 'application/json', 'x-teachme-token': token }, body: JSON.stringify({ op, ...more }) })
@@ -142,7 +167,6 @@
       ? b.files.map(f => `<button type="button" role="tab" class="file${f === b.path ? ' on' : ''}" aria-selected="${f === b.path}" data-file="${esc(f)}">${esc(f)}</button>`).join('')
       : '<span class="quiet">No files yet.</span>'
     $b('.fname').textContent = b.path ?? 'Pick a file'
-    editor.disabled = b.path === null
     benchState()
   }
 
@@ -162,8 +186,9 @@
     if (r.error && !/not there/.test(r.error)) return benchState(r.error)
     b.path = path
     b.saved = r.text ?? ''
-    editor.value = b.saved
+    editor.open(b.saved, path)
     drawFiles()
+    markErrors()
   }
 
   async function save() {
@@ -173,6 +198,7 @@
     const r = await api('save', { path: b.path, text })
     if (r.error) { benchState(r.error); return false }
     b.saved = text
+    b.errors = b.errors.filter(e => e.file !== b.path)
     if (!b.files.includes(b.path)) { b.files.push(b.path); drawFiles() }
     benchState()
     return true
@@ -190,18 +216,25 @@
     const r = await api('run', { cmd })
     b.busy = false
     $b('.cmd button').disabled = false
-    out.className = `cmd-out ${r.error || r.code ? 'failed' : 'ok'}`
-    out.innerHTML = `<span class="t-c">$ ${esc(cmd)}</span>\n${r.error ? `<span class="t-err">${esc(r.error)}</span>` : output(r.out || '(no output)')}${r.code ? `\n<span class="t-warn">exit code ${esc(r.code)}</span>` : ''}`
-    // A command may make or change files: show them as they are now
+    // A command may make or change files: list them first, so errors in new files link too
     await loadFiles()
-    if (b.path && !dirty()) { const fresh = await api('read', { path: b.path }); if (fresh.text !== undefined && fresh.text !== b.saved) { b.saved = fresh.text; editor.value = fresh.text; benchState() } }
+    out.className = `cmd-out ${r.error || r.code ? 'failed' : 'ok'}`
+    out.innerHTML = `<span class="t-c">$ ${esc(cmd)}</span>\n${r.error ? `<span class="t-err">${esc(r.error)}</span>` : linked(output(r.out || '(no output)'))}${r.code ? `\n<span class="t-warn">exit code ${esc(r.code)}</span>` : ''}`
+    b.errors = r.code ? errorsIn(r.out ?? '') : []
+    const open = b.path
+    if (open && !dirty()) {
+      const fresh = await api('read', { path: open })
+      // Another file may be open by now, or typed in: then the late text is not for the editor
+      if (b.path === open && !dirty() && fresh.text !== undefined && fresh.text !== b.saved) { b.saved = fresh.text; editor.replace(fresh.text) }
+    }
+    markErrors()
   }
 
   // Each screen: a new practice folder loads its files; a step that names a file opens it
   function syncBench(s) {
     if (!s?.where) return
     $b('.bench-dir').textContent = s.where.dir
-    if (b.dir !== s.where.dir) { b.dir = s.where.dir; b.path = null; b.saved = ''; editor.value = ''; $b('.cmd-out').hidden = true; loadFiles(s.where.file) }
+    if (b.dir !== s.where.dir) { b.dir = s.where.dir; b.path = null; b.saved = ''; b.errors = []; editor.close(); $b('.cmd-out').hidden = true; loadFiles(s.where.file) }
     else if (s.where.file && s.where.file !== b.path && !dirty()) loadFiles(s.where.file)
   }
 
@@ -211,19 +244,24 @@
     if (t.dataset.file) openFile(t.dataset.file)
     if (t.dataset.bench === 'save') save()
     if (t.dataset.bench === 'files') loadFiles()
+    if (t.dataset.jump) (t.dataset.jump === b.path ? Promise.resolve() : openFile(t.dataset.jump)).then(() => b.path === t.dataset.jump && editor.goTo(Number(t.dataset.line)))
   })
   bench.addEventListener('submit', e => {
     e.preventDefault()
     const input = e.target.cmd
+    if (input.value.trim() && input.value !== b.history.at(-1)) b.history.push(input.value)
+    b.at = b.history.length
+    b.draft = ''
     runCmd(input.value)
     input.select()
   })
-  editor.addEventListener('input', () => benchState())
-  editor.addEventListener('keydown', e => {
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') { e.preventDefault(); save() }
-    // Tab indents in the editor; Esc then Tab leaves it, so the keyboard is never trapped
-    if (e.key === 'Tab' && !e.shiftKey && !editor.dataset.leave) { e.preventDefault(); editor.setRangeText('    ', editor.selectionStart, editor.selectionEnd, 'end'); benchState() }
-    editor.dataset.leave = e.key === 'Escape' ? '1' : ''
+  // Up and Down walk through the commands run before, like a terminal
+  $b('.cmd input').addEventListener('keydown', e => {
+    if ((e.key !== 'ArrowUp' && e.key !== 'ArrowDown') || !b.history.length) return
+    e.preventDefault()
+    if (b.at === b.history.length) b.draft = e.target.value
+    b.at = Math.min(Math.max(b.at + (e.key === 'ArrowUp' ? -1 : 1), 0), b.history.length)
+    e.target.value = b.history[b.at] ?? b.draft
   })
 
   // While a press is on its way nothing else in the lesson can be pressed; the workbench is not part of it
@@ -356,6 +394,8 @@
 
   function draw(isNew) {
     const y = window.scrollY
+    // Redrawing takes the workbench out of the page: whoever was typing in it keeps typing
+    const typing = bench.contains(document.activeElement) && document.activeElement
     status.className = `status ${link}`
     status.textContent = link === 'up' ? 'Connected' : link === 'wait' ? 'Connecting…' : 'Claude Code is off'
     const atHome = page === 'home' || (!screen && library)
@@ -372,13 +412,14 @@
     if (!atHome && link !== 'down' && screen?.where) {
       const card = root.querySelector('.card')
       card?.insertBefore(bench, card.querySelector('.result'))
+      if (typing?.isConnected) typing.focus({ preventScroll: true })
       syncBench(screen)
     }
     window.scrollTo(0, isNew ? 0 : y)
     document.querySelectorAll('.bar > i[data-w]').forEach(f => { f.style.width = `${f.dataset.w}%` })
     document.querySelectorAll('.ring[data-p]').forEach(r => r.style.setProperty('--p', r.dataset.p))
     if (link !== 'up') lock()
-    bench.querySelectorAll('button').forEach(x => { x.disabled = link !== 'up' || (b.busy && x.type === 'submit') })
+    bench.querySelectorAll('[data-bench], [data-file], .cmd button').forEach(x => { x.disabled = link !== 'up' || (b.busy && x.type === 'submit') })
   }
 
   document.addEventListener('click', e => {
@@ -435,7 +476,7 @@
   document.addEventListener('keydown', e => {
     if (page === 'home' && e.key === 'Enter' && !/INPUT|TEXTAREA|BUTTON/.test(e.target.tagName) && library?.courses?.[0]) { page = 'lesson'; send({ action: `course:${library.courses[0].root}` }); return }
     if (page === 'home') return
-    if (e.ctrlKey || e.metaKey || e.altKey || !screen || link !== 'up' || confirmBox.open || /INPUT|TEXTAREA/.test(e.target.tagName)) return
+    if (e.ctrlKey || e.metaKey || e.altKey || !screen || link !== 'up' || confirmBox.open || /INPUT|TEXTAREA/.test(e.target.tagName) || bench.contains(e.target)) return
     const k = e.key === 'ArrowLeft' ? 'left' : e.key.toLowerCase()
     if (/^[1-8]$/.test(k) && screen.choices?.some(c => c.n === Number(k)) && !screen.choices.some(c => c.mark)) { send({ choose: Number(k) }); e.preventDefault(); return }
     if (k === 'enter' && !['BUTTON', 'SUMMARY', 'A'].includes(document.activeElement?.tagName)) {

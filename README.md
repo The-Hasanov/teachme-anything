@@ -4,7 +4,7 @@ Learn any technical skill with Claude Code as your teacher, in your browser.
 
 An AI tutor plugin for [Claude Code](https://claude.com/claude-code). It writes a course on any programming language, tool or codebase for you, gives you hands-on exercises checked by tests on your machine, and uses spaced repetition so mistakes don't come back. It runs on your Claude Code subscription: no API key, no extra cost.
 
-<img src="docs/lesson.png" width="640" alt="Teach Me Anything in the browser: a question answered right, why it is right, and the path of lessons beside it">
+<img src="docs/web-lesson.png" width="640" alt="Teach Me Anything in the browser: a question answered right, why it is right, and the path of lessons beside it">
 
 ## Quick start
 
@@ -24,7 +24,7 @@ Needs [Node.js](https://nodejs.org) for the page.
 
 - **Every course in one place.** Home lists all your courses. One click continues any of them, or starts a new one.
 - **A course written for you.** No ready-made courses: yours is planned from your answers and re-planned as you go. Finished it? Press **More lessons** for the next ones.
-- **Real practice, in the page.** Edit the exercise files and run commands right in the lesson. Check runs the tests on your machine. Missing tools install in one click.
+- **Real practice, in the page.** Exercises open in a built-in code editor: syntax colours for 20 languages, autocomplete, search, undo, and every file of your practice folder in tabs. Run your code from the command box; an error's file and line are one click away and underlined in the editor. Check runs the tests on your machine. Missing tools install in one click.
 - **Mistakes fixed for good.** A repeated mistake comes back from a new angle until it sticks.
 - **Look back anytime.** Every finished lesson stays one click away on your path, and every reading on its own Readings page.
 - **Explore freely.** Read any topic in depth, with no tests: press **Explore** or say "explore &lt;topic&gt;".
@@ -34,7 +34,7 @@ Needs [Node.js](https://nodejs.org) for the page.
 
 ## How it works
 
-Claude Code runs the course: it writes the lessons, checks your answers and runs the exercise tests. The lesson page is served from your own machine at `http://127.0.0.1:4747` while Claude Code is open; only your machine can reach it. Close Claude Code and the page says so; start it again and the page carries on where you were.
+Claude Code runs the course: it writes the lessons, checks your answers and runs the exercise tests. The lesson page is served from your own machine at `http://127.0.0.1:4747` (or a free port if that one is taken) while Claude Code is open; only your machine can reach it. Close Claude Code and the page says so; start it again and the page carries on where you were.
 
 ## Skills
 

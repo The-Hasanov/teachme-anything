@@ -241,9 +241,9 @@ dialog .actions { position: static; margin: 20px 0 0; padding: 0; border: 0; bac
 .fname { font-family: var(--mono); font-weight: 600; }
 .saved { flex: 1; color: var(--muted); }
 .saved.dirty { color: var(--wrong); }
-.editor textarea { display: block; width: 100%; min-height: 260px; max-height: 60vh; padding: 14px 16px; resize: vertical; border: 0; outline: none; background: var(--card); color: var(--fg); font: .9rem/1.6 var(--mono); tab-size: 4; white-space: pre; }
-.editor textarea:disabled { opacity: .6; }
-.editor textarea:focus { box-shadow: inset 0 0 0 2px var(--accent-soft); }
+.code-host .cm-editor { resize: vertical; overflow: hidden; }
+.jump { padding: 0; border: 0; background: none; font: inherit; color: inherit; text-decoration: underline dotted; text-underline-offset: 3px; }
+.jump:hover { color: var(--accent); }
 .cmd { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-top: 1px solid var(--line); background: #15140f; }
 .cmd .prompt { color: var(--accent); font: 600 .95rem var(--mono); padding-left: 4px; }
 .cmd input { flex: 1; min-width: 0; padding: 8px 4px; border: 0; outline: none; background: none; color: #e8e6df; font: .9rem var(--mono); }

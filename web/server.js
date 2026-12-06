@@ -11,7 +11,7 @@ const PORT = Number(process.env.TEACHME_PORT) || 4747
 const DIR = process.env.TEACHME_HOME || path.join(os.homedir(), '.teachme')
 const FILE = path.join(DIR, 'web.json')
 const PAGE = path.join(__dirname, 'public')
-const STATIC = { '/': 'index.html', '/app.js': 'app.js', '/app.css': 'app.css' }
+const STATIC = { '/': 'index.html', '/app.js': 'app.js', '/editor.js': 'editor.js', '/app.css': 'app.css' }
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' }
 const MAX_WAIT_MS = 25_000
 const MAX_EVENTS = 200
@@ -72,7 +72,9 @@ const server = http.createServer(async (req, res) => {
   if (file) {
     return fs.readFile(path.join(PAGE, file), (err, data) => err
       ? json(res, 404, { error: 'not found' })
-      : res.writeHead(200, { 'content-type': TYPES[path.extname(file)], 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' }).end(data))
+      : res.writeHead(200, { 'content-type': TYPES[path.extname(file)], 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' })
+        // The editor's own stylesheet is let in by a nonce made fresh for each page load
+        .end(file === 'index.html' ? String(data).replaceAll('{{nonce}}', crypto.randomBytes(16).toString('base64')) : data))
   }
   if (!allowed(req, url)) return json(res, 403, { error: 'forbidden' })
 
