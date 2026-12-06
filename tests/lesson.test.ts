@@ -7,16 +7,13 @@ import { apply, press, replay, screen } from '../hooks/engine/engine'
 import type { Ctx } from '../hooks/engine/engine'
 import type { Course, Press, Screen, Segment } from '../hooks/engine/types'
 import { isStaleScaffold, judgeProbe } from '../hooks/host/adapters'
-import { lessonGuard } from '../hooks/lesson'
+import { hash } from '../hooks/host/library'
+import { courseFolder, lessonGuard } from '../hooks/lesson'
 
 const ROOT = 'C:/learn'
 // The kit resolves POSIX paths against the host drive (/tmp -> C:/tmp); undo that so a Linux run keys like its cwd.
 // On a Linux or macOS host it resolves a drive path against the cwd (C:/learn -> /repo/C:/learn); undo that too.
 const norm = (p: string) => p.replace(/\\/g, '/').replace(/^[A-Za-z]:(?=\/tmp\/)/, '').replace(/^\/.*\/(?=[A-Za-z]:\/)/, '')
-const PANE = {
-  plugin: 'teachme-anything', component: 'Pane', requestId: 'teach',
-  props: { title: 'Teach Me', isFocused: true, bodyColumns: 60, placement: 'dock', scroll: { offset: 0, bodyRows: 40 }, view: {} },
-} as const
 
 type Run = (argv: readonly string[], cwd: string, path?: string) => { exitCode: number; stdout: string; stderr?: string } | undefined
 const LINUX_ENV: Record<string, string> = { HOME: '/home/learner', SHELL: '/bin/zsh', PATH: '/usr/bin:/bin' }
@@ -47,11 +44,117 @@ async function seed($: Parameters<Parameters<typeof test>[1]>[0], files: Record<
   return $.tool.call({ tool: 'mcp__teachme-anything__start_course', subject: lib.course.subject } as never)
 }
 
+// The browser page as a test sees it: the screens the plugin sends it, read as the text and buttons a learner
+// sees, and clicks handed back through the same long poll the real page uses
+type View = { screen: Screen | null; dashboard: { title: string } | null; library?: { courses: { root: string; subject: string }[]; note?: string } }
+type Node = { text: string; key?: string }
+const GLYPH = { ok: '✓', todo: '○', fail: '⚠', run: '…', now: '●', half: '◐', read: '📖' } as const
+
+function read(sc: Screen | null | undefined): Record<'Text' | 'Markdown' | 'Code' | 'Button', Node[]> {
+  const n: Record<'Text' | 'Markdown' | 'Code' | 'Button', Node[]> = { Text: [], Markdown: [], Code: [], Button: [] }
+  const text = (...t: string[]) => n.Text.push(...t.map(x => ({ text: x })))
+  if (!sc) { text('Say "teach me <subject>" to start.'); return n }
+  const line = (l: NonNullable<Screen['lines']>[number]) => {
+    if (l.action) { text(`${GLYPH[l.mark]} `); n.Button.push({ key: `line-${l.action}`, text: l.text }) } else text(`${l.sub ? '  ' : ''}${GLYPH[l.mark]} ${l.text}`)
+    if (l.detail) text(`${l.sub ? '    ' : '  '}${l.detail}`)
+  }
+  if (sc.progress) sc.progress.action ? n.Button.push({ key: `act-${sc.progress.action}`, text: sc.progress.label }) : text(sc.progress.label)
+  text('▎', sc.title)
+  if (sc.body) n.Markdown.push({ text: sc.body })
+  if (sc.compare) { n.Markdown.push({ text: sc.compare.text }); text(`Where it stops: ${sc.compare.stops}`) }
+  if (sc.code) n.Code.push({ text: sc.code.source })
+  if (sc.where) text(`Practice folder: ${sc.where.dir}${sc.where.file ? `/${sc.where.file}` : ''}`)
+  if (sc.frame) {
+    text(`Frame ${sc.frame.i + 1} of ${sc.frame.n}`)
+    if (sc.frame.state) n.Code.push({ text: sc.frame.state })
+    if (sc.frame.code) n.Code.push({ text: sc.frame.code })
+    text(sc.frame.note)
+  }
+  if (sc.output !== undefined) text('▸ Output', ...sc.output.split('\n').map(l => l || ' '))
+  if (sc.table) {
+    const t = sc.table
+    const w = t.columns.map((c, k) => Math.max(c.length, ...t.rows.map(r => r.cells[k]!.length + (r.at === k ? 1 : 0))))
+    text(t.columns.map((c, k) => c.padEnd(w[k]!)).join('  '))
+    for (const r of t.rows) text(r.cells.map((c, k) => (r.at === k ? `▸${c}` : c).padEnd(w[k]!)).join('  ') + (r.mark === 'right' ? '  ✓' : r.mark === 'wrong' ? '  ✗' : ''))
+  }
+  if (sc.built) {
+    if (!sc.built.length) text('Press the lines in order.')
+    sc.built.forEach((b, i) => text(`${i + 1}. ${b.text}${b.mark === 'right' ? '  ✓' : b.mark === 'wrong' ? '  ✗' : ''}`))
+  }
+  sc.lines?.forEach(line)
+  for (const t of sc.tiles ?? []) text(t.value, t.label)
+  if (sc.chart) text(sc.chart.label)
+  for (const g of sc.groups ?? []) { text(g.title); g.lines.forEach(line) }
+  const answered = sc.choices?.some(x => x.mark) || (sc.result && sc.result.tone !== 'info')
+  for (const ch of sc.choices ?? []) {
+    if (ch.used) text(`✓ ${ch.n}  ${ch.text}`)
+    else if (ch.mark || answered) text(`${ch.mark === 'right' || ch.mark === 'key' ? '✓' : ch.mark === 'wrong' ? '✗' : ' '} ${ch.n}  ${ch.text}`)
+    else n.Button.push({ key: `choose-${ch.n}`, text: `${ch.here ? '▸ ' : ''}${ch.done ? '✓ ' : ''}${ch.text}${ch.here ? ' (here)' : ''}` })
+    if (ch.code && ch.code.trim() !== ch.text.trim()) n.Code.push({ text: ch.code })
+    if (ch.mark && ch.why) text(`    ${ch.why}`)
+  }
+  if (sc.hint) text(`Hint ${sc.hint.level}. ${sc.hint.text}`)
+  if (sc.result) {
+    if (sc.result.tone === 'right' || sc.result.tone === 'wrong') text(`${sc.result.tone === 'right' ? '✓ ' : '⚠ '}${sc.result.text}`)
+    else if (sc.result.tone === 'wait') text(`… ${sc.result.text}`)
+    else n.Markdown.push({ text: sc.result.text })
+  }
+  for (const a of sc.actions) n.Button.push({ key: `act-${a.id}`, text: a.label })
+  if (sc.more) { text('More'); n.Markdown.push({ text: sc.more }) }
+  return n
+}
+
+function browser(clock: { advance: (ms: number) => Promise<void> }) {
+  const views: View[] = []
+  const answers = new Map<number, Record<string, unknown>>()
+  const queue: object[] = []
+  let seq = 0
+  let waiting: ((r: Reply) => void) | undefined
+  const deliver = (): Reply => {
+    const events = queue.splice(0).map(e => ({ ...e, seq: ++seq }))
+    return { status: 200, text: JSON.stringify({ boot: 'b1', last: seq, events }) }
+  }
+  const fetch = (url: string, body: string): Reply | Promise<Reply> => {
+    if (url.endsWith('/lesson/view')) { views.push(JSON.parse(body)); return { status: 204 } }
+    if (url.endsWith('/lesson/work')) { const m = JSON.parse(body); answers.set(m.id, m.result); return { status: 204 } }
+    if (url.includes('wait=0')) return { status: 200, text: JSON.stringify({ boot: 'b1', last: seq, events: [] }) }
+    return queue.length ? deliver() : new Promise<Reply>(r => { waiting = r })
+  }
+  // A click waits for the plugin's long poll: on its first one the plugin is still starting its poller
+  const send = async (e: object) => {
+    queue.push(e)
+    for (let i = 0; i < 3 && queue.length; i++) {
+      if (!waiting) { await clock.advance(2000); continue }
+      const w = waiting
+      waiting = undefined
+      w(deliver())
+    }
+    await clock.advance(10)
+  }
+  const screen = () => views.at(-1)?.screen ?? null
+  const all = (type: keyof ReturnType<typeof read>) => read(screen())[type]
+  const match = (t: string, want?: string | RegExp) => want === undefined || (typeof want === 'string' ? t === want : want.test(t))
+  return {
+    views, answers, screen, send, fetch,
+    press: async ({ key }: { key: string }) => send({ type: 'press', press: key.startsWith('choose-') ? { choose: Number(key.slice(7)) } : { action: key.replace(/^(act|line)-/, '') }, t: 0 }),
+    input: async (text: string) => send({ type: 'press', press: { text }, t: 0 }),
+    work: async (op: string, more: object = {}) => { await send({ type: 'work', id: seq + 1, op, ...more }); return answers.get(seq)! },
+    findAll: async ({ type }: { type: string }) => all(type as keyof ReturnType<typeof read>),
+    find: async ({ type, text }: { type: string; text?: string | RegExp }) => all(type as keyof ReturnType<typeof read>).find(x => match(x.text, text)),
+    unmount: async () => undefined,
+  }
+}
+type Page = ReturnType<typeof browser>
+let current: Page | undefined
+const page = async () => current!
+
 function world(on: Parameters<Parameters<typeof test>[1]>[1], run?: Run, os: 'windows' | 'linux' = 'windows') {
   const files: Record<string, string> = {}
   const calls = { model: 0, runs: [] as string[] }
   const net: { fetch?: (url: string, init?: { method?: string; headers?: Record<string, string> }) => Reply | Promise<Reply> } = {}
   const clock = mock.clock(on, { now: Date.parse('2026-10-27T10:00:00Z') })
+  const web = current = browser(clock)
+  files[`${os === 'linux' ? '/home/learner' : 'C:/Users/learner'}/.teachme/web.json`] = JSON.stringify({ port: 7, token: 't', pid: 7 })
   mock.store(on, {})
   on('env.get', (_, e) => ({ value: os === 'linux' ? LINUX_ENV[e.name] : e.name === 'OS' ? 'Windows_NT' : e.name === 'USERPROFILE' ? 'C:/Users/learner' : undefined }))
   on('session.cwd', () => ({ value: ROOT }))
@@ -62,7 +165,7 @@ function world(on: Parameters<Parameters<typeof test>[1]>[1], run?: Run, os: 'wi
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.log', () => ({ value: undefined }))
   on('http.fetch', async (_, e) => {
-    const r = await net.fetch?.(e.url, e.init)
+    const r = e.url.startsWith('http://127.0.0.1:7/') ? await web.fetch(e.url, (e.init as { body?: string } | undefined)?.body ?? '{}') : await net.fetch?.(e.url, e.init)
     if (!r) throw new Error('ECONNREFUSED')
     return { value: { ok: r.status < 300, headers: {}, text: '', requestId: '', key: '', ...r } }
   })
@@ -77,18 +180,20 @@ function world(on: Parameters<Parameters<typeof test>[1]>[1], run?: Run, os: 'wi
   on('fs.list', (_, e) => {
     const dir = norm(e.path ?? ROOT) + '/'
     const names = [...new Set(Object.keys(files).filter(f => f.startsWith(dir)).map(f => f.slice(dir.length).split('/')[0]!))]
-    return { value: names.map(name => ({ name, kind: files[dir + name] !== undefined ? 'file' : 'directory', size: 0, mtimeMs: 0, isLink: false })) }
+    return { value: names.map(name => ({ name, kind: files[dir + name] !== undefined ? 'file' : 'dir', size: 0, mtimeMs: 0, isLink: false })) }
   })
+  // The web page's server is a child held open: never started in a test
+  on('process.open', (_, e) => { calls.runs.push(`open ${e.argv.join(' ')}`); throw new Error('no child in tests') })
   on('process.run', (_, e) => {
     calls.runs.push(e.argv.join(' '))
     const r = run?.(e.argv, norm(e.init?.cwd ?? ROOT), e.init?.env?.PATH)
     if (r) return { value: { stderr: '', ...r, isStdoutTruncated: false, isStderrTruncated: false } }
     return { value: { exitCode: 0, stdout: e.argv[0] === 'git' && e.argv[1] === '--version' ? 'git version 2.55.0' : '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
-  return { files, calls, net, clock }
+  return { files, calls, net, clock, web }
 }
 
-test('teach me Git in an empty folder: course installed, pane drawn everywhere, presses never call a model', async ($, on) => {
+test('teach me Git in an empty folder: course installed, shown in the browser, presses never call a model', async ($, on) => {
   const { files, calls } = world(on)
   const { prompts, relay } = agents($, on)
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
@@ -97,21 +202,16 @@ test('teach me Git in an empty folder: course installed, pane drawn everywhere, 
   expect(files[`${ROOT}/.teachme/course.json`]).toContain('"teachme.course/1"')
   expect(files[`${ROOT}/.teachme/scripts/branches-1.json`]).toContain('feature/login')
 
-  for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
-    const ui = await $.ui.mount({ ...PANE, surface })
-    expect((await ui.find({ type: 'Text', text: /Git for teamwork/ }))?.text).toBe('Git for teamwork')
-    expect(await ui.findAll({ type: 'Button' })).toHaveLength(surface === 'terminal' ? 4 : 3)
-    await ui.unmount()
-  }
-
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const ui = await page()
+  expect((await ui.find({ type: 'Text', text: /Git for teamwork/ }))?.text).toBe('Git for teamwork')
+  expect(await ui.findAll({ type: 'Button' })).toHaveLength(3)
   await ui.press({ key: 'choose-1' })
   await ui.press({ key: 'choose-2' })
   await ui.press({ key: 'choose-1' })
   expect((await ui.find({ type: 'Text', text: /Your setup/ }))?.text).toBe('Your setup')
   // The setup ran with no press. This world answers every command with success, so the lessons' checks "pass before
   // the task": verify fails, and the doctor is one click away.
-  expect((await ui.findAll({ type: 'Button' })).map(b => b.text)).toEqual(['Fix it for me', 'Check again', 'Open in VS Code'])
+  expect((await ui.findAll({ type: 'Button' })).map(b => b.text)).toEqual(['Fix it for me', 'Check again'])
   // A lesson that fails its check is set aside, and lesson 1 is asked for again, written for this learner
   await relay()
   expect(prompts()).toEqual([expect.stringMatching(/Write segment "branches-1"[\s\S]*first lesson/)])
@@ -151,7 +251,7 @@ test('teach me this codebase: the author reads the repo, practice runs on a clon
   expect(prompts()[0]).toMatch(/the project in C:\/learn/)
   expect(prompts()[0]).toContain('["git","clone","--quiet","C:/learn","."]')
   expect(files[`${ROOT}/.git/info/exclude`]).toMatch(/\n\/practice\/\n$/)
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const ui = await page()
   await ui.press({ key: 'choose-1' }); await ui.press({ key: 'choose-2' }); await ui.press({ key: 'choose-1' })
   expect(await ui.find({ type: 'Text', text: /Reading the project.*about 3 minutes/ })).toBeTruthy()
 
@@ -173,7 +273,7 @@ test('lesson 1 waits for the tools the course needs: it is verified on this mach
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await $.tool.call({ tool: 'mcp__teachme-anything__start_course', subject: 'Kubernetes' } as never)
   await relay()
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const ui = await page()
   for (const key of ['choose-1', 'choose-2', 'choose-1']) await ui.press({ key })
   const course = {
     format: 'teachme.course/1', id: 'k8s', subject: 'Kubernetes', goal: 'run an app on a cluster', intake: [],
@@ -184,7 +284,7 @@ test('lesson 1 waits for the tools the course needs: it is verified on this mach
   await $.tool.call({ tool: 'mcp__teachme-anything__submit_course', course } as never)
   await relay()
   expect(prompts()).toHaveLength(1)
-  expect((await ui.findAll({ type: 'Button' })).map(b => b.text)).toEqual(['Install everything', 'Check again', 'Open in VS Code'])
+  expect((await ui.findAll({ type: 'Button' })).map(b => b.text)).toEqual(['Install everything', 'Check again'])
   installed = true
   await ui.press({ key: 'act-setup' })
   await relay()
@@ -201,7 +301,7 @@ test('Docker installed but its engine stopped is not set up: the learner gets In
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await $.tool.call({ tool: 'mcp__teachme-anything__start_course', subject: 'Docker' } as never)
   await relay()
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const ui = await page()
   for (const key of ['choose-1', 'choose-3', 'choose-1']) await ui.press({ key })
   const course = {
     format: 'teachme.course/1', id: 'docker', subject: 'Docker', goal: 'run apps in containers', intake: [],
@@ -211,7 +311,7 @@ test('Docker installed but its engine stopped is not set up: the learner gets In
   }
   await $.tool.call({ tool: 'mcp__teachme-anything__submit_course', course } as never)
   await relay()
-  expect((await ui.findAll({ type: 'Button' })).map(b => b.text)).toEqual(['Install everything', 'Check again', 'Open in VS Code'])
+  expect((await ui.findAll({ type: 'Button' })).map(b => b.text)).toEqual(['Install everything', 'Check again'])
   expect(prompts()).toHaveLength(1)
   await ui.unmount()
 })
@@ -223,7 +323,7 @@ test('placement in the pane: questions come with the course, are answered by cli
   await $.tool.call({ tool: 'mcp__teachme-anything__start_course', subject: 'Kubernetes' } as never)
   await relay()
   expect(prompts()[0]).toMatch(/Add "placement": 4 or 5 questions/)
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const ui = await page()
   const texts = async () => [...await ui.findAll({ type: 'Text' }), ...await ui.findAll({ type: 'Markdown' })].map(t => t.text).join(' | ')
   const buttons = async () => (await ui.findAll({ type: 'Button' })).map(b => b.text)
   // "I use it, with gaps": the check waits for the course its questions come with
@@ -243,7 +343,7 @@ test('placement in the pane: questions come with the course, are answered by cli
   expect(prompts()).toHaveLength(1)
 
   expect(await texts()).toMatch(/Where to start · 1 of 2[\s\S]*What runs in a pod\?/)
-  expect(await buttons()).toEqual(['Containers', 'Nodes', "I don't know", 'Skip the check', 'Open in VS Code'])
+  expect(await buttons()).toEqual(['Containers', 'Nodes', "I don't know", 'Skip the check'])
   await ui.press({ key: 'choose-1' })
   await ui.press({ key: 'act-dontknow' })
   expect(await texts()).toMatch(/Your lessons start at \*?\*?Services/)
@@ -265,11 +365,11 @@ test('a subject with no course: the intake runs while the author writes the cour
   await relay()
   expect(prompts()).toHaveLength(1)
 
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.findAll({ type: 'Button' })).map(b => b.text)).toEqual(['My job', 'A project of my own', 'A course or an interview', 'Curiosity', 'Open in VS Code'])
+  const ui = await page()
+  expect((await ui.findAll({ type: 'Button' })).map(b => b.text)).toEqual(['My job', 'A project of my own', 'A course or an interview', 'Curiosity'])
   await ui.press({ key: 'choose-1' }); await ui.press({ key: 'choose-2' }); await ui.press({ key: 'choose-1' })
   expect((await ui.find({ type: 'Text', text: /Writing your course/ }))).toBeTruthy()
-  expect((await ui.findAll({ type: 'Button' })).map(b => b.text)).toEqual(['Open in VS Code'])
+  expect((await ui.findAll({ type: 'Button' })).map(b => b.text)).toEqual([])
 
   const submit = async (course: unknown) => JSON.parse((await $.tool.call({ tool: 'mcp__teachme-anything__submit_course', course } as never)).result as string)
   const course = {
@@ -285,7 +385,7 @@ test('a subject with no course: the intake runs while the author writes the cour
   expect(files[`${ROOT}/.teachme/course.json`]).toMatch(/"What do you want it for\?"/)
 
   // The intake was answered first, so the setup runs and lesson 1 is written for this learner at once
-  expect((await ui.findAll({ type: 'Button' })).map(b => b.text)).toEqual(['Continue', 'Open in VS Code'])
+  expect((await ui.findAll({ type: 'Button' })).map(b => b.text)).toEqual(['Continue'])
   await relay()
   expect(prompts()).toHaveLength(2)
   expect(prompts()[1]).toMatch(/Write segment "basics-1"[\s\S]*first lesson. Fit it to their intake answers/)
@@ -306,41 +406,9 @@ test('a subject with no course: the intake runs while the author writes the cour
   expect(await replan([...course.phases, deploy])).toMatchObject({ ok: true })
   expect(JSON.parse(files[`${ROOT}/.teachme/course.json`]!).phases.map((p: { id: string }) => p.id)).toEqual(['basics', 'deploy'])
   expect(Object.entries(files).find(([f]) => f.endsWith('/.teachme/metrics.jsonl'))?.[1]).toMatch(/"kind":"segment-rejected","seg":"basics-1","errors":\["[^"]*skill pods is tested before/)
-  expect((await ui.findAll({ type: 'Button' })).map(b => b.text)).toEqual(['Start Pods', 'Progress', 'Explore', 'Open in VS Code'])
+  expect((await ui.findAll({ type: 'Button' })).map(b => b.text)).toEqual(['Start Pods', 'Progress', 'Explore'])
   // The learner sees the new plan on their path
   expect((await ui.findAll({ type: 'Text' })).map(t => t.text).join(' | ')).toMatch(/Pods[\s\S]*Deployments/)
-  await ui.unmount()
-})
-
-test('the terminal pane draws a trace table, a reorder answer and a stepper frame', async ($, on) => {
-  world(on)
-  let shown: Screen | null = null
-  on('state.get', (_, e) => ({ value: { value: e.key === 'screen' && shown ? { shape: 'screen-1', value: shown } : undefined, version: 1 } }))
-  const place = (course: Course, seg: Segment, id: string, presses: Press[]) => {
-    const c: Ctx = { state: replay([{ ts: 0, type: 'course', course: course.id }, { ts: 0, type: 'stage', stage: 'lesson' }, { ts: 0, type: 'enter', seg: seg.id, step: seg.steps.findIndex(x => x.id === id) }]), course, segments: { [seg.id]: seg }, now: 0 }
-    for (const p of presses) for (const e of press(c, p).events) c.state = apply(c.state, e)
-    return screen(c)
-  }
-  const show = async (sc: Screen) => { shown = sc; return $.ui.mount({ ...PANE, surface: 'terminal' }) }
-
-  let ui = await show(place(bigo.course, bigo.bigo1, 'o3', [{ choose: 1 }, { choose: 3 }]))
-  expect((await ui.find({ type: 'Text', text: /^3 +▸\?/ }))).toBeTruthy()
-  await ui.unmount()
-  ui = await show(place(python.course, python.lists1, 'p5', [{ choose: 2 }]))
-  expect((await ui.find({ type: 'Text', text: '1. def total(prices):' }))).toBeTruthy()
-  expect((await ui.find({ type: 'Text', text: /^✓ 2 / }))).toBeTruthy()
-  expect((await ui.findAll({ type: 'Button' })).map(b => b.text)).toContain('Undo')
-  await ui.unmount()
-  ui = await show(place(bigo.course, bigo.bigo1, 'o2', [{ action: 'frame-next' }]))
-  expect((await ui.find({ type: 'Text', text: 'Frame 2 of 6' }))).toBeTruthy()
-  expect((await ui.find({ type: 'Button', text: 'Next frame' }))).toBeTruthy()
-  // ← is not a letter: Previous frame takes P, unless another button on the screen already has it
-  const hotkeyOf = async (text: string) => JSON.stringify((await ui.findAll({ type: 'Button' })).find(b => b.text === text)).match(/"hotkey":"(\w)"/)?.[1]
-  expect(await hotkeyOf('Previous frame')).toBe('p')
-  await ui.unmount()
-  ui = await show({ kind: 'step', title: 'T', actions: [{ id: 'practice', label: 'Practice this', key: 'p' }, { id: 'frame-prev', label: 'Previous frame', key: 'left' }] } as Screen)
-  expect(await hotkeyOf('Practice this')).toBe('p')
-  expect(await hotkeyOf('Previous frame')).toBeUndefined()
   await ui.unmount()
 })
 
@@ -380,16 +448,16 @@ function machine(files: Record<string, string>): Run {
 }
 
 test('a whole Big-O lesson and a Python code task in the terminal pane, buttons only', async ($, on) => {
-  const w: { files: Record<string, string> } = world(on, (argv, cwd) => machine(w.files)(argv, cwd))
-  const press = async (ui: Awaited<ReturnType<typeof $.ui.mount>>, ...keys: string[]) => { for (const key of keys) await ui.press({ key }) }
-  const title = async (ui: Awaited<ReturnType<typeof $.ui.mount>>) => {
+  const w: ReturnType<typeof world> = world(on, (argv, cwd) => machine(w.files)(argv, cwd))
+  const press = async (ui: Page, ...keys: string[]) => { for (const key of keys) await ui.press({ key }) }
+  const title = async (ui: Page) => {
     const texts = (await ui.findAll({ type: 'Text' })).map(t => t.text)
     return texts[texts.indexOf('▎') + 1]
   }
 
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await seed($, w.files, bigo)
-  let ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  let ui = await page()
   await press(ui, 'choose-1', 'choose-1', 'choose-1')
   expect((await ui.findAll({ type: 'Text' })).map(t => t.text)).toContain('✓ Examples checked on your machine')
   await press(ui, 'act-continue', 'act-start')
@@ -409,8 +477,7 @@ test('a whole Big-O lesson and a Python code task in the terminal pane, buttons 
   expect(shown).toContain('Your progress')
   expect(shown).toEqual(expect.arrayContaining(['right', 'right first try', 'answers']))
   expect(shown.find(t => /^\d+%$/.test(t))).toBeDefined()
-  expect(shown).toEqual(expect.arrayContaining(['100 ┤', '  0 ┤']))
-  expect(shown.filter(t => /^[ ▁▂▃▄▅▆▇█]+$/.test(t) && /█/.test(t)).length).toBeGreaterThan(1)
+  expect(ui.screen()?.chart?.points.length).toBeGreaterThan(1)
   expect(shown).toEqual(expect.arrayContaining(['Strengths', 'To work on', 'Skills']))
   expect((await ui.findAll({ type: 'Button' })).map(b => b.text)).toContain('Back to Today')
   await press(ui, 'act-back')
@@ -439,7 +506,7 @@ test('Explore with no course: open a topic, the reading is checked before it is 
   const toasts: string[] = []
   on('ui.toast', (_, e) => { toasts.push((e as { text: string }).text); return { value: undefined } })
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const ui = await page()
   const texts = async () => (await Promise.all(['Text', 'Markdown', 'Code'].map(type => ui.findAll({ type } as never)))).flat().map(t => (t as { text?: string }).text).join(' | ')
   const buttons = async () => (await ui.findAll({ type: 'Button' })).map(b => b.text)
 
@@ -460,15 +527,14 @@ test('Explore with no course: open a topic, the reading is checked before it is 
 
   // Read in any order: next, contents, a section by number, back, deeper
   expect(await texts()).toMatch(/Section 1 of 3[\s\S]*One owner[\s\S]*The Rust Book: ownership/)
-  expect(await buttons()).toEqual(['Next section', 'Contents', 'Go deeper', 'Other topics', 'Close', 'Open in VS Code'])
+  expect(await buttons()).toEqual(['Next section', 'Contents', 'Go deeper', 'Other topics', 'Close'])
   await ui.press({ key: 'act-next' })
   expect(await texts()).toMatch(/Section 2 of 3[\s\S]*Moves[\s\S]*moved/)
   await ui.press({ key: 'act-contents' })
-  expect(await buttons()).toEqual(['✓ One owner', '▸ ✓ Moves (here)', 'Drop', 'Back to the reading', 'Open in VS Code'])
+  expect(await buttons()).toEqual(['✓ One owner', '▸ ✓ Moves (here)', 'Drop', 'Back to the reading'])
   await ui.press({ key: 'choose-3' })
   expect(await texts()).toMatch(/Section 3 of 3[\s\S]*Drop[\s\S]*To explore next: Borrowing · Lifetimes · Smart pointers/)
-  expect(await buttons()).toEqual(['Other topics', 'Previous', 'Contents', 'Go deeper', 'Close', 'Open in VS Code'])
-  expect(JSON.stringify((await ui.findAll({ type: 'Button' })).find(b => b.text === 'Previous'))).toMatch(/"hotkey":"p"/)
+  expect(await buttons()).toEqual(['Other topics', 'Previous', 'Contents', 'Go deeper', 'Close'])
   await ui.press({ key: 'act-deeper' })
   await relay()
   expect(prompts()[1]).toMatch(/goes deeper into "Drop", a section of the reading "Rust ownership"/)
@@ -479,7 +545,7 @@ test('Explore with no course: open a topic, the reading is checked before it is 
   expect(await submit({ ...reading, id: 'rust-drop', topic: 'Rust ownership: Drop' })).toMatchObject({ ok: true })
   expect(toasts).toEqual([expect.stringMatching(/"Rust ownership: Drop" is ready in Explore/)])
   await $.tool.call({ tool: 'mcp__teachme-anything__explore' } as never)
-  expect(await buttons()).toEqual(['Rust ownership · 3 of 3 read', 'Rust ownership: Drop · 0 of 3 read', 'Borrowing', 'Lifetimes', 'Smart pointers', 'Close', 'Open in VS Code'])
+  expect(await buttons()).toEqual(['Rust ownership · 3 of 3 read', 'Rust ownership: Drop · 0 of 3 read', 'Borrowing', 'Lifetimes', 'Smart pointers', 'Close'])
   // A reading opened again starts where it was left, not at its first section
   await ui.press({ key: 'choose-1' })
   expect(await texts()).toMatch(/Section 3 of 3[\s\S]*Drop/)
@@ -506,8 +572,8 @@ test('Explore lists the readings kept in .teachme/read/, and skips one that is b
   files[`${ROOT}/.teachme/read/no-sources.json`] = JSON.stringify({ ...reading, id: 'no-sources', topic: 'No sources', sections: reading.sections.map(x => ({ ...x, sources: [] })) })
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await $.tool.call({ tool: 'mcp__teachme-anything__explore' } as never)
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  expect((await ui.findAll({ type: 'Button' })).map(b => b.text)).toEqual(['Rust ownership · 0 of 3 read', 'Borrowing', 'Lifetimes', 'Smart pointers', 'Close', 'Open in VS Code'])
+  const ui = await page()
+  expect((await ui.findAll({ type: 'Button' })).map(b => b.text)).toEqual(['Rust ownership · 0 of 3 read', 'Borrowing', 'Lifetimes', 'Smart pointers', 'Close'])
   // A reading kept here opens at once, with no author and no model
   await ui.press({ key: 'choose-1' })
   expect((await ui.findAll({ type: 'Text' })).map(t => t.text).join(' | ')).toMatch(/Section 1 of 3/)
@@ -515,11 +581,11 @@ test('Explore lists the readings kept in .teachme/read/, and skips one that is b
 })
 
 test('Explore from a lesson opens on the step\'s skill, and Close returns to the same step', async ($, on) => {
-  const w: { files: Record<string, string> } = world(on, (argv, cwd) => machine(w.files)(argv, cwd))
+  const w: ReturnType<typeof world> = world(on, (argv, cwd) => machine(w.files)(argv, cwd))
   const { prompts, relay } = agents($, on)
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await seed($, w.files, python)
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const ui = await page()
   for (const key of ['choose-1', 'choose-1', 'choose-1', 'act-continue', 'act-start']) await ui.press({ key })
   const title = async () => (await ui.findAll({ type: 'Text' })).map(t => t.text).join(' | ')
   expect(await title()).toMatch(/A list, by position/)
@@ -533,15 +599,15 @@ test('Explore from a lesson opens on the step\'s skill, and Close returns to the
 })
 
 test('a Python code task in the terminal pane: where to work, a mistake caught, then solved', async ($, on) => {
-  const w: { files: Record<string, string> } = world(on, (argv, cwd) => machine(w.files)(argv, cwd))
+  const w: ReturnType<typeof world> = world(on, (argv, cwd) => machine(w.files)(argv, cwd))
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await seed($, w.files, python)
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const ui = await page()
   for (const key of ['choose-1', 'choose-1', 'choose-1']) await ui.press({ key })
   expect((await ui.findAll({ type: 'Text' })).map(t => t.text)).toContain('✓ Examples and exercises checked on your machine')
   for (const key of ['act-continue', 'act-start', 'act-next', 'choose-1', 'act-next', 'choose-2', 'act-next', 'act-next', 'choose-2', 'choose-4', 'choose-5', 'choose-3', 'choose-1', 'act-next', 'choose-1', 'act-next']) await ui.press({ key })
   const texts = async () => (await ui.findAll({ type: 'Text' })).map(t => t.text)
-  expect(await texts()).toEqual(expect.arrayContaining(['Your turn: top three', 'Edit practice/python-lists/stats.py', 'In a second terminal: cd practice/python-lists']))
+  expect(await texts()).toEqual(expect.arrayContaining(['Your turn: top three', 'Practice folder: practice/python-lists/stats.py']))
   const stats = `${ROOT}/practice/python-lists/stats.py`
   w.files[stats] = 'def top_three(nums):\n    nums.sort(reverse=True)\n    return nums[:3]\n'
   await ui.press({ key: 'act-check' })
@@ -554,17 +620,17 @@ test('a Python code task in the terminal pane: where to work, a mistake caught, 
 
 test('build with me: pick a suggested project, it is planned into the course, and milestone 1 starts with the system part written', async ($, on) => {
   const todo = `${ROOT}/practice/todo`
-  const w: { files: Record<string, string> } = world(on, (argv, cwd) =>
+  const w: ReturnType<typeof world> = world(on, (argv, cwd) =>
     argv.join(' ') === 'python -m unittest' ? { exitCode: (w.files[`${cwd}/todo.py`] ?? '').includes('items.append') ? 0 : 1, stdout: '' } : machine(w.files)(argv, cwd))
   const { prompts, relay } = agents($, on)
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await seed($, w.files, bigo)
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const ui = await page()
   for (const key of ['choose-1', 'choose-1', 'choose-1', 'act-continue']) await ui.press({ key })
 
   const suggestions = [{ title: 'Todo CLI', pitch: 'a todo list that stays fast as it grows' }, { title: 'Search', pitch: 'binary search over your notes' }]
   await $.tool.call({ tool: 'mcp__teachme-anything__build_with_me', suggestions } as never)
-  expect((await ui.findAll({ type: 'Button' })).map(b => b.text)).toEqual(['Todo CLI: a todo list that stays fast as it grows', 'Search: binary search over your notes', 'Not now', 'Open in VS Code'])
+  expect((await ui.findAll({ type: 'Button' })).map(b => b.text)).toEqual(['Todo CLI: a todo list that stays fast as it grows', 'Search: binary search over your notes', 'Not now'])
   await ui.press({ key: 'choose-1' })
   await relay()
   expect(prompts().at(-1)).toMatch(/"Todo CLI"[\s\S]*submit_project/)
@@ -583,7 +649,7 @@ test('build with me: pick a suggested project, it is planned into the course, an
   expect((await submit(phase, { ...m1, practice: { ...m1.practice, adds: [['@write', 'todo.py', 'x']] }, steps: [m1.steps[0], { ...task, uses: ['growth-order'] }] })).errors.join(' ')).toMatch(/adds writes todo.py, a file the learner writes/)
   expect(await submit(phase, { ...m1, steps: [m1.steps[0], { ...task, uses: ['growth-order'] }] })).toMatchObject({ ok: true, id: 'todo' })
 
-  for (let i = 0; i < 50 && !Object.keys(w.files).some(k => k.includes('/.teachme/log/') && w.files[k]!.includes('"added"')); i++) await ui.findAll({ type: 'Text' })
+  for (let i = 0; i < 50 && !Object.keys(w.files).some(k => k.includes('/.teachme/log/') && w.files[k]!.includes('"added"')); i++) await w.clock.advance(10)
   const course = JSON.parse(w.files[`${ROOT}/.teachme/course.json`]!)
   expect(course.phases.map((p: { id: string }) => p.id)).toEqual(['todo', 'basics'])
   expect(w.files[`${todo}/todo.py`]).toContain('pass')
@@ -596,14 +662,14 @@ test('build with me: pick a suggested project, it is planned into the course, an
 // Bug reports, replayed: each test failed before its fix.
 
 test('#14 Ask sends the step to the agent, and its explanation shows under the step; a question of their own goes too', async ($, on) => {
-  const w: { files: Record<string, string> } = world(on, (argv, cwd) => machine(w.files)(argv, cwd))
+  const w: ReturnType<typeof world> = world(on, (argv, cwd) => machine(w.files)(argv, cwd))
   const sent: string[] = []
   on('prompt.submit', (_, e) => { sent.push(e.text ?? ''); return { text: e.text ?? '' } })
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', (_, e) => ({ text: e.answer }))
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await seed($, w.files, bigo)
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const ui = await page()
   for (const key of ['choose-1', 'choose-1', 'choose-1', 'act-continue', 'act-start']) await ui.press({ key })
   const texts = async () => [...await ui.findAll({ type: 'Text' }), ...await ui.findAll({ type: 'Markdown' })].map(t => t.text).join(' | ')
 
@@ -619,7 +685,7 @@ test('#14 Ask sends the step to the agent, and its explanation shows under the s
   await $.turn.complete({ answer: 'Big-O asks how the work grows as the input grows.', durationMs: 1, isAborted: false, turnId: 'q1', reason: 'answer' })
   expect(await texts()).toMatch(/Big-O asks how the work grows as the input grows\./)
 
-  await $.ui.input({ plugin: 'teachme-anything', key: 'intake-text', text: 'why not count seconds?' })
+  await (await page()).input('why not count seconds?')
   expect(sent[1]).toMatch(/About the Teach Me step "Big-O counts growth": why not count seconds\?/)
   expect(await texts()).toMatch(/Answering "why not count seconds\?"…/)
   await ui.press({ key: 'act-back' })
@@ -635,12 +701,12 @@ const keys = async (ui: Drawn) => (await ui.findAll({ type: 'Button' })).map(b =
 const shown = async (ui: Drawn) => [...await ui.findAll({ type: 'Text' }), ...await ui.findAll({ type: 'Markdown' }), ...await ui.findAll({ type: 'Button' })].map(t => t.text).join(' | ')
 
 test('#lost-exam a question in the chat keeps the half-filled answer on screen, still answerable', async ($, on) => {
-  const w: { files: Record<string, string> } = world(on, (argv, cwd) => machine(w.files)(argv, cwd))
+  const w: ReturnType<typeof world> = world(on, (argv, cwd) => machine(w.files)(argv, cwd))
   on('prompt.submit', (_, e) => ({ text: e.text ?? '' }))
   agents($, on)
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await seed($, w.files, bigo)
-  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  const ui = await page()
   for (const key of [...TO_TRACE, 'choose-1']) await ui.press({ key })
   await $.prompt.submit({ text: 'why does the inner loop count?' } as never)
   expect(await shown(ui)).toMatch(/Trace a loop in a loop[\s\S]*2\s+▸\?[\s\S]*Ask in the chat/)
@@ -657,11 +723,11 @@ test('#lost-exam a question in the chat keeps the half-filled answer on screen, 
 })
 
 test('#lost-exam a restart in the check before the next lesson resumes it, answer kept, then goes on', async ($, on) => {
-  const w: { files: Record<string, string> } = world(on, (argv, cwd) => machine(w.files)(argv, cwd))
+  const w: ReturnType<typeof world> = world(on, (argv, cwd) => machine(w.files)(argv, cwd))
   agents($, on)
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await seed($, w.files, bigo)
-  let ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  let ui = await page()
   for (const key of [...TO_TRACE, 'choose-2', 'choose-3', 'choose-6', 'choose-8']) await ui.press({ key })
   // A learner who answers what is shown, wrong where there is a choice, until the check before the next lesson
   for (let i = 0; i < 30 && !/Before you move on/.test(await shown(ui)); i++) {
@@ -674,7 +740,7 @@ test('#lost-exam a restart in the check before the next lesson resumes it, answe
   await ui.unmount()
 
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
-  ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  ui = await page()
   expect(await shown(ui)).toMatch(/You stopped at: \*\*Before you move on\*\* · 1 of 1/)
   await ui.press({ key: 'act-continue' })
   expect(await shown(ui)).toBe(check)
@@ -684,11 +750,11 @@ test('#lost-exam a restart in the check before the next lesson resumes it, answe
 })
 
 test('Previous in the pane: earlier steps read-only, then Back to the half-answered trace, nothing lost', async ($, on) => {
-  const w: { files: Record<string, string> } = world(on, (argv, cwd) => machine(w.files)(argv, cwd))
+  const w: ReturnType<typeof world> = world(on, (argv, cwd) => machine(w.files)(argv, cwd))
   agents($, on)
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await seed($, w.files, bigo)
-  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  const ui = await page()
   for (const key of [...TO_TRACE, 'choose-1']) await ui.press({ key })
   const before = await shown(ui)
   await ui.press({ key: 'act-prev' })
@@ -707,12 +773,12 @@ test('Previous in the pane: earlier steps read-only, then Back to the half-answe
 })
 
 test('every reading studied stays reachable: all of them in Explore and on their own Readings page, none on the path', async ($, on) => {
-  const w: { files: Record<string, string> } = world(on, (argv, cwd) => machine(w.files)(argv, cwd))
+  const w: ReturnType<typeof world> = world(on, (argv, cwd) => machine(w.files)(argv, cwd))
   agents($, on)
   for (let i = 0; i < 10; i++) w.files[`${ROOT}/.teachme/read/topic-${i}.json`] = JSON.stringify({ ...reading, id: `topic-${i}`, topic: `Topic ${i}`, sections: reading.sections.map(x => ({ ...x, code: undefined })) })
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await seed($, w.files, bigo)
-  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  const ui = await page()
   for (const key of ['choose-1', 'choose-1', 'choose-1', 'act-continue']) await ui.press({ key })
   const texts = async () => (await ui.findAll({ type: 'Button' })).map(b => b.text)
   expect((await texts()).filter(t => /^Topic \d$/.test(t))).toHaveLength(0)
@@ -765,7 +831,7 @@ test('#13 the author of the next lesson, asked for by a press, starts from a rel
   expect(await call('submit_segment', { segment: lesson('basics-1', 'Pods') }, 'a1')).toMatchObject({ ok: true })
   await end('a1')
 
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const ui = await page()
   for (const key of ['choose-1', 'choose-2', 'choose-1', 'act-continue', 'act-start']) await ui.press({ key })
   expect([prompts().length, relays]).toEqual([1, ['r2']])
   await relay()
@@ -806,7 +872,7 @@ test('the last lesson done, More lessons plans new phases after it and writes th
   expect(await call('submit_segment', { segment: lesson('basics-1', 'pods'), phases: [course.phases[0], services] }, 'a1')).toMatchObject({ ok: true })
   await end('a1')
 
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const ui = await page()
   for (const key of ['choose-1', 'choose-2', 'choose-1', 'act-continue', 'act-start', 'act-next', 'choose-1', 'act-next']) await ui.press({ key })
   await relay()
   expect(prompts().at(-1)).toMatch(/Write segment "services-1"/)
@@ -857,7 +923,7 @@ test('#18 an author that ends without submitting records why in the metrics', as
   expect(await call('submit_segment', { segment: lesson('basics-1', 'Pods') }, 'a1')).toMatchObject({ ok: true })
   await end('a1')
 
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const ui = await page()
   for (const key of ['choose-1', 'choose-2', 'choose-1', 'act-continue', 'act-start']) await ui.press({ key })
   expect([prompts().length, relays]).toEqual([1, ['r2']])
   await relay()
@@ -870,17 +936,17 @@ test('#18 an author that ends without submitting records why in the metrics', as
 
 test('#6 a tool installed by hand during setup is found by Check again, even with no install plan (Linux)', async ($, on) => {
   let installed = false
-  const w: { files: Record<string, string> } = world(on, (argv, cwd) => {
+  const w: ReturnType<typeof world> = world(on, (argv, cwd) => {
     if (/^python3?$/.test(argv[0]!) && argv[1] === '--version') return installed ? { exitCode: 0, stdout: 'Python 3.13.0' } : { exitCode: 127, stdout: '', stderr: 'not found' }
     return machine(w.files)(argv, cwd)
   }, 'linux')
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await seed($, w.files, python)
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const ui = await page()
   const texts = async () => (await ui.findAll({ type: 'Text' })).map(t => t.text).join(' | ')
   for (const key of ['choose-1', 'choose-1', 'choose-1']) await ui.press({ key })
   expect(await texts()).toMatch(/Python 3 \| +Not on this machine yet/)
-  expect((await ui.findAll({ type: 'Button' })).map(b => b.text)).toEqual(['Install everything', 'Check again', 'Open in VS Code'])
+  expect((await ui.findAll({ type: 'Button' })).map(b => b.text)).toEqual(['Install everything', 'Check again'])
   installed = true
   await ui.press({ key: 'act-setup' })
   expect(await texts()).toMatch(/✓ Examples and exercises checked on your machine/)
@@ -915,7 +981,7 @@ test('#7 the Bash guard blocks writes into .teachme/ but lets reads with stderr 
     'rm .teachme/course.json', 'mv a .teachme/b', "sed -i 's/a/b/' .teachme/course.json", 'echo x | tee .teachme/x',
   ]
   const allowed = [
-    'ls -la ~/.teachme/vscode/ 2>&1', 'cat .teachme/course.json 2>/dev/null',
+    'ls -la ~/.teachme/ 2>&1', 'cat .teachme/course.json 2>/dev/null',
     `python3 -c "import json; print(json.load(open('.teachme/course.json'))['subject'])" 2>/dev/null`,
     'grep -c stage .teachme/log/d1.jsonl > /tmp/count.txt',
   ]
@@ -925,7 +991,7 @@ test('#7 the Bash guard blocks writes into .teachme/ but lets reads with stderr 
 
 test('a missing tool: one click on Install everything lets the doctor install it with no prompts, then the setup is checked again', async ($, on) => {
   let installed = false
-  const w: { files: Record<string, string> } = world(on, (argv, cwd) => {
+  const w: ReturnType<typeof world> = world(on, (argv, cwd) => {
     if (/^python3?$/.test(argv[0]!) && argv[1] === '--version') return installed ? { exitCode: 0, stdout: 'Python 3.13.0' } : { exitCode: 127, stdout: '', stderr: 'not found' }
     return machine(w.files)(argv, cwd)
   }, 'linux')
@@ -933,11 +999,11 @@ test('a missing tool: one click on Install everything lets the doctor install it
   on('tool.check', () => ({ decision: 'ask' }) as never)
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await seed($, w.files, python)
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const ui = await page()
   const texts = async () => (await ui.findAll({ type: 'Text' })).map(t => t.text).join(' | ')
   const check = async (agentId: string) => ((await $.tool.check({ tool: 'Bash', input: { command: 'sudo apt-get install -y python3' }, agentId } as never)) as { decision?: string }).decision
   for (const key of ['choose-1', 'choose-1', 'choose-1']) await ui.press({ key })
-  expect((await ui.findAll({ type: 'Button' })).map(b => b.text)).toEqual(['Install everything', 'Check again', 'Open in VS Code'])
+  expect((await ui.findAll({ type: 'Button' })).map(b => b.text)).toEqual(['Install everything', 'Check again'])
   expect(await check('a1')).not.toBe('allow')
   await ui.press({ key: 'act-heal' })
   await relay()
@@ -948,7 +1014,7 @@ test('a missing tool: one click on Install everything lets the doctor install it
   installed = true
   expect((await $.tool.call({ tool: 'mcp__teachme-anything__recheck_setup' } as never)).result).toMatch(/^✓ Python 3: Python 3\.13\.0\n✓ Practice folder/)
   expect(await texts()).toMatch(/✓ Python 3[\s\S]*✓ Examples and exercises checked on your machine/)
-  expect((await ui.findAll({ type: 'Button' })).map(b => b.text)).toEqual(['Continue', 'Open in VS Code'])
+  expect((await ui.findAll({ type: 'Button' })).map(b => b.text)).toEqual(['Continue'])
   await end('a1')
   expect(await check('a1')).not.toBe('allow')
   await ui.unmount()
@@ -956,7 +1022,7 @@ test('a missing tool: one click on Install everything lets the doctor install it
 
 test('#12 a tool only on the login shell PATH is found, and every later command runs on that PATH', async ($, on) => {
   const pythonRuns: (string | undefined)[] = []
-  const w: { files: Record<string, string> } = world(on, (argv, cwd, path) => {
+  const w: ReturnType<typeof world> = world(on, (argv, cwd, path) => {
     if (argv[0] === '/bin/zsh' && argv[1] === '-lc') return { exitCode: 0, stdout: '/home/learner/.pyenv/shims:/usr/bin' }
     if (/^python3?$/.test(argv[0]!)) {
       pythonRuns.push(path)
@@ -966,43 +1032,13 @@ test('#12 a tool only on the login shell PATH is found, and every later command 
   }, 'linux')
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await seed($, w.files, python)
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const ui = await page()
   for (const key of ['choose-1', 'choose-1', 'choose-1']) await ui.press({ key })
   expect((await ui.findAll({ type: 'Text' })).map(t => t.text).join(' | ')).toMatch(/✓ Python 3[\s\S]*✓ Examples and exercises checked on your machine/)
   const after = pythonRuns.slice(pythonRuns.findIndex(p => p?.includes('.pyenv')))
   expect(after.length).toBeGreaterThan(3)
   expect(after.every(p => p === '/home/learner/.pyenv/shims:/usr/bin:/bin:/home/learner/.cargo/bin:/home/learner/.local/bin:/opt/homebrew/bin:/usr/local/bin')).toBe(true)
   await ui.unmount()
-})
-
-test('Open in VS Code in the terminal pane launches VS Code on the folder, then shows the lesson view and the step file', async ($, on) => {
-  const { files, net, clock, calls } = world(on)
-  const views: { layout?: unknown }[] = []
-  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
-  await seed($, files, python)
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  await ui.press({ key: 'open-vscode' })
-  expect(calls.runs.at(-1)).toBe(`cmd /c code ${ROOT}`)
-  expect(views).toEqual([])
-
-  files['C:/Users/learner/.teachme/vscode/7.json'] = JSON.stringify({ port: 7, token: 't', folders: [ROOT], pid: 7 })
-  net.fetch = (url, init) => {
-    if (url.includes('/lesson/view')) { views.push(JSON.parse((init as { body: string }).body)); return { status: 200 } }
-    const reply = { status: 200, text: JSON.stringify({ boot: 'b1', last: 0, events: [] }) }
-    return url.includes('wait=0') ? reply : new Promise<Reply>(() => {})
-  }
-  await clock.advance(2000)
-  expect(views.filter(v => v.layout)).toEqual([expect.objectContaining({ screen: expect.anything(), layout: { op: 'reveal' } })])
-
-  views.length = 0
-  await ui.press({ key: 'open-vscode' })
-  expect(calls.runs.filter(r => r.includes('code'))).toHaveLength(1)
-  expect(views.at(-1)?.layout).toEqual({ op: 'reveal' })
-  await ui.unmount()
-
-  const desktop = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  expect(await desktop.find({ type: 'Button', text: 'Open in VS Code' })).toBeUndefined()
-  await desktop.unmount()
 })
 
 test('#25 a check whose test filter matches no test fails, and says why', () => {
@@ -1051,22 +1087,15 @@ test('reset with new lessons: the written lessons are set aside, practice is rew
   expect(await call('submit_segment', { segment: lesson('basics-1', 'Pods') }, 'a1')).toMatchObject({ ok: true })
   await end('a1')
 
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const ui = await page()
   for (const key of ['choose-1', 'choose-2', 'choose-1', 'act-continue', 'act-start']) await ui.press({ key })
   expect([prompts().length, relays]).toEqual([1, ['r2']])
   await relay()
   expect(prompts()[1]).toMatch(/Write segment "basics-2"/)
   expect(await call('submit_segment', { segment: lesson('basics-2', 'Pods again', ['pods']) }, 'a2')).toEqual({ ok: true, id: 'basics-2' })
   await end('a2', 'Submitted basics-2.')
-  let release: ((r: Reply) => void) | undefined
-  let seq = 0
-  const reply = (events: unknown[]) => ({ status: 200, text: JSON.stringify({ boot: 'b1', last: seq, events }) })
-  files['C:/Users/learner/.teachme/vscode/7.json'] = JSON.stringify({ port: 7, token: 't', folders: [ROOT], pid: 7 })
-  net.fetch = url => url.includes('/lesson/view') ? { status: 200 } : url.includes('wait=0') ? reply([]) : new Promise<Reply>(r => { release = r })
-  await clock.advance(2000)
-  const send = async (action: string) => { seq++; release?.(reply([{ seq, type: 'press', press: { action }, t: 0 }])); await clock.advance(10) }
-
-  await send('reset::fresh')
+  // The reset is confirmed in the browser page: its press comes from there
+  await ui.press({ key: 'act-reset::fresh' })
   expect(Object.keys(files).filter(f => f.includes('/.teachme/scripts-old/')).map(f => f.replace(/\.\d+\.json$/, '')).sort())
     .toEqual([`${ROOT}/.teachme/scripts-old/basics-1`, `${ROOT}/.teachme/scripts-old/basics-2`])
   expect(calls.runs.filter(r => r.includes(' del '))).toHaveLength(2)
@@ -1076,37 +1105,8 @@ test('reset with new lessons: the written lessons are set aside, practice is rew
   await ui.unmount()
 })
 
-test('#10 a VS Code window driven by a newer session: this one stops drawing there and says so in its band', async ($, on) => {
-  const { files, net, clock } = world(on)
-  let status = 200
-  let release = () => {}
-  const views: string[] = []
-  files['C:/Users/learner/.teachme/vscode/7.json'] = JSON.stringify({ port: 7, token: 't', folders: [ROOT], pid: 7 })
-  net.fetch = (url, init) => {
-    if (url.includes('/lesson/view')) { views.push(url); return { status } }
-    const reply = () => ({ status, text: JSON.stringify({ boot: 'b1', last: 0, events: [] }) })
-    // A long poll waits until the test lets it answer, as the window would
-    return url.includes('wait=0') ? reply() : new Promise<Reply>(r => { release = () => r(reply()) })
-  }
-  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
-  await seed($, files, git)
-  await clock.advance(2000)
-  expect(views.length).toBeGreaterThan(0)
-  status = 409
-  release()
-  await clock.advance(2000)
-  const drawn = views.length
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
-  await ui.press({ key: 'choose-1' })
-  expect(views.length).toBe(drawn)
-  const band = await $.ui.mount({ plugin: 'teachme-anything', component: 'AbovePrompt', requestId: 'band', props: { hasSurvey: false }, surface: 'terminal' } as never)
-  expect((await band.findAll({ type: 'Text' })).map(t => t.text).join(' ')).toMatch(/VS Code shows a newer Claude Code session/)
-  await band.unmount()
-  await ui.unmount()
-})
-
 test('the <tchm> pointer goes on a chat message only when it changed', async ($, on) => {
-  const w: { files: Record<string, string> } = world(on, (argv, cwd) => machine(w.files)(argv, cwd))
+  const w: ReturnType<typeof world> = world(on, (argv, cwd) => machine(w.files)(argv, cwd))
   const sent: string[] = []
   on('prompt.submit', (_, e) => { sent.push(e.text ?? ''); return { text: e.text ?? '' } })
   agents($, on)
@@ -1114,7 +1114,7 @@ test('the <tchm> pointer goes on a chat message only when it changed', async ($,
   // A folder from before position.md: its .gitignore gets the line, once
   w.files[`${ROOT}/.teachme/.gitignore`] = 'env.json\nmetrics.jsonl\nstaging/\n'
   await seed($, w.files, bigo)
-  const ui = await $.ui.mount({ ...PANE, surface: 'vscode' })
+  const ui = await page()
   for (const key of TO_TRACE) await ui.press({ key })
   expect(w.files[`${ROOT}/.teachme/.gitignore`]).toBe('env.json\nmetrics.jsonl\nstaging/\nposition.md\nsession.lock\nCLAUDE.md\n')
   // CLAUDE.md in that folder says what each file is, for an agent that opens one
@@ -1176,7 +1176,7 @@ test('a lock left by a session that crashed is stale: no warning, and it never b
 })
 
 test('Explore reopens a reading read before on its contents: the learner picks the section, nothing new counted as read', async ($, on) => {
-  const w: { files: Record<string, string> } = world(on, (argv, cwd) => machine(w.files)(argv, cwd))
+  const w: ReturnType<typeof world> = world(on, (argv, cwd) => machine(w.files)(argv, cwd))
   const files = w.files
   files[`${ROOT}/.teachme/read/rust-ownership.json`] = JSON.stringify(reading)
   files[`${ROOT}/.teachme/log/dold-2026-10.jsonl`] = JSON.stringify({ ts: Date.parse('2026-10-26T10:00:00Z'), type: 'read', reading: 'rust-ownership', section: 0 }) + '\n'
@@ -1184,7 +1184,7 @@ test('Explore reopens a reading read before on its contents: the learner picks t
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await seed($, files, python)
   await $.tool.call({ tool: 'mcp__teachme-anything__explore', topic: 'Rust ownership' } as never)
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const ui = await page()
   expect(await shown(ui)).toMatch(/3 sections\. Open any of them\./)
   const logged = () => Object.entries(files).filter(([f]) => f.includes('/.teachme/log/') && !f.includes('dold')).map(([, t]) => t).join('')
   expect(logged()).not.toMatch(/"type":"read"/)
@@ -1196,12 +1196,12 @@ test('Explore reopens a reading read before on its contents: the learner picks t
 })
 
 test('the agent opens a page to show the learner: a reading\'s contents, a lesson they reached, the path, their progress', async ($, on) => {
-  const w: { files: Record<string, string> } = world(on, (argv, cwd) => machine(w.files)(argv, cwd))
+  const w: ReturnType<typeof world> = world(on, (argv, cwd) => machine(w.files)(argv, cwd))
   w.files[`${ROOT}/.teachme/read/rust-ownership.json`] = JSON.stringify(reading)
   agents($, on)
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await seed($, w.files, python)
-  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const ui = await page()
   for (const key of ['choose-1', 'choose-1', 'choose-1', 'act-continue', 'act-start']) await ui.press({ key })
   const open = async (page: string, name?: string) => JSON.parse(String((await $.tool.call({ tool: 'mcp__teachme-anything__open', page, ...(name ? { name } : {}) } as never) as { result: unknown }).result))
   // "show me the materials on ownership": the reading's contents, nothing counted as read
@@ -1217,5 +1217,95 @@ test('the agent opens a page to show the learner: a reading\'s contents, a lesso
   // A name that matches nothing says what there is
   expect((await open('lesson', 'ownership')).error).toMatch(/Reached: Lists and functions/)
   expect((await open('reading', 'enums')).error).toMatch(/Readings: Rust ownership/)
+  await ui.unmount()
+})
+
+test('Home in the browser: every course listed, one click switches course and its lock, a new subject starts in ~/TeachMe', async ($, on) => {
+  const w = world(on)
+  const { prompts, relay } = agents($, on)
+  on('session.id', () => ({ value: 's1' }))
+  const sent: string[] = []
+  on('prompt.submit', (_, e) => { sent.push(e.text ?? ''); return { text: e.text ?? '' } })
+  const OTHER = 'C:/Users/learner/TeachMe/big-o'
+  const LIB = 'C:/Users/learner/.teachme/courses/'
+  const library = () => Object.keys(w.files).filter(f => f.startsWith(LIB)).map(f => JSON.parse(w.files[f]!).root).sort()
+  w.files[`${OTHER}/.teachme/course.json`] = JSON.stringify(bigo.course)
+  for (const g of bigo.segments) w.files[`${OTHER}/.teachme/scripts/${g.id}.json`] = JSON.stringify(g)
+  w.files[`${LIB}${hash(OTHER)}.json`] = JSON.stringify({ root: OTHER })
+  w.files[`${ROOT}/.teachme/course.json`] = JSON.stringify(git.course)
+  for (const g of git.segments) w.files[`${ROOT}/.teachme/scripts/${g.id}.json`] = JSON.stringify(g)
+
+  const views = w.web.views
+  const send = (action: string) => w.web.press({ key: `act-${action}` })
+
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  await w.clock.advance(2000)
+  // The browser opens by itself on the course in this folder, which joins the library
+  expect(w.calls.runs.filter(r => /^open|start/.test(r)).map(r => r.replace(/node .*\/web\//, 'node web/'))).toEqual(['open node web/server.js', 'cmd /d /c start  http://127.0.0.1:7/?t=t'])
+  expect(library()).toEqual([OTHER, ROOT].sort())
+  expect(views.at(-1)?.dashboard?.title).toBe(git.course.subject)
+
+  await send('library')
+  expect(views.at(-1)?.library?.courses.map(c => c.subject).sort()).toEqual([bigo.course.subject, git.course.subject].sort())
+
+  // One click on another course: it opens, the lock moves with it, and the agent is told where it lives
+  await send(`course:${OTHER}`)
+  expect(views.at(-1)?.dashboard?.title).toBe(bigo.course.subject)
+  expect(w.files[`${ROOT}/.teachme/session.lock`]).toBe('')
+  expect(JSON.parse(w.files[`${OTHER}/.teachme/session.lock`]!).id).toBe('s1')
+  await $.prompt.submit({ text: 'what is n here?' } as never)
+  expect(sent.at(-1)).toBe(`what is n here?\n\n<tchm>${OTHER}/.teachme/position.md</tchm>`)
+
+  // Learn something new from Home: written into the library while the intake runs
+  await send('new:Docker basics')
+  await relay()
+  expect(prompts().at(-1)).toMatch(/teach me Docker basics/)
+  expect(library()).toEqual([OTHER, ROOT, 'C:/Users/learner/TeachMe/docker-basics'].sort())
+  expect(views.at(-1)?.screen?.kind).toBe('intake')
+  // While that course is written, switching away waits and says why
+  await send(`course:${ROOT}`)
+  expect(views.at(-1)?.library?.note).toMatch(/Docker basics is still being written/)
+  expect(views.at(-1)?.dashboard?.title).toBe('Docker basics')
+})
+
+test('/tutor in a folder with no course opens the browser on Home', async ($, on) => {
+  const w = world(on)
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'tutor' } as never)
+  await w.clock.advance(2000)
+  expect(w.calls.runs.filter(r => /start /.test(r))).toEqual(['cmd /d /c start  http://127.0.0.1:7/?t=t'])
+})
+
+test('each subject started from Home gets its own folder', () => {
+  expect(courseFolder('Docker basics')).toBe('docker-basics')
+  expect(courseFolder(' Python ')).toBe(courseFolder('python'))
+  const names = ['C', 'C++', 'C#', '日本語', '中文'].map(courseFolder)
+  expect(new Set(names).size).toBe(5)
+  expect(names.every(n => /^[a-z0-9-]+$/.test(n))).toBe(true)
+})
+
+test('the browser workbench: a code task solved in the page, files and commands kept inside the practice folder', async ($, on) => {
+  const w: ReturnType<typeof world> = world(on, (argv, cwd) => machine(w.files)(argv, cwd))
+  const views = w.web.views
+  const ask = w.web.work
+
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  await seed($, w.files, python)
+  await w.clock.advance(2000)
+  const ui = await page()
+  for (const key of ['choose-1', 'choose-1', 'choose-1', 'act-continue', 'act-start', 'act-next', 'choose-1', 'act-next', 'choose-2', 'act-next', 'act-next', 'choose-2', 'choose-4', 'choose-5', 'choose-3', 'choose-1', 'act-next', 'choose-1', 'act-next']) await ui.press({ key })
+  expect(views.at(-1)?.screen).toMatchObject({ kind: 'exercise', where: { dir: 'practice/python-lists', file: 'stats.py' } })
+
+  expect((await ask('files')).files).toContain('stats.py')
+  expect(await ask('read', { path: '../course.json' })).toEqual({ error: '../course.json is outside the practice folder.' })
+  expect(await ask('save', { path: 'C:/Windows/x.txt', text: 'x' })).toMatchObject({ error: expect.stringMatching(/outside the practice folder/) })
+  expect(await ask('save', { path: 'stats.py', text: 'def top_three(nums):\n    return sorted(nums, reverse=True)[:3]\n' })).toEqual({})
+  expect((await ask('read', { path: 'stats.py' })).text).toMatch(/sorted\(nums/)
+  expect(await ask('run', { cmd: 'python stats.py' })).toEqual({ code: 0, out: '' })
+  expect(w.calls.runs.at(-1)).toBe('cmd /d /s /c python stats.py')
+
+  // Check, pressed in the page, judges what was saved there
+  await w.web.press({ key: 'act-check' })
+  expect(views.at(-1)?.screen?.result?.text).toBe('Done. That is the result the task asked for.')
   await ui.unmount()
 })

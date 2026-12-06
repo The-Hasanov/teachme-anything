@@ -2,7 +2,7 @@
 name: explore
 description: >
   Opens Teach Me's Explore mode: a detailed reading on any topic, studied freely with no questions or tests, in the
-  VS Code lesson view and the terminal pane. Use when the learner says "explore <topic>", "I want to read about
+  lesson view. Use when the learner says "explore <topic>", "I want to read about
   <topic>", "explain <topic> in depth", "teach me everything about <topic>", "just let me study <topic>", "no quiz",
   or wants to look something up outside their course. Works with or without a course in this folder.
 ---

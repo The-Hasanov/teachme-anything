@@ -1,7 +1,7 @@
 {
   "name": "teachme-anything",
-  "version": "0.8.8",
-  "description": "Learn any technical skill with Claude Code as your teacher: lessons that answer every click instantly, real exercises checked on your machine, mistakes traced to their cause and re-checked later, in VS Code or the terminal.",
+  "version": "0.9.0",
+  "description": "Learn any technical skill with Claude Code as your teacher, in your browser, on your Claude Code subscription: every course in one place, lessons that answer every click instantly, real exercises checked on your machine, mistakes traced to their cause and re-checked later.",
   "author": {
     "name": "The-Hasanov",
     "url": "https://github.com/The-Hasanov"
@@ -13,7 +13,6 @@
     "education",
     "tutor",
     "learning",
-    "vscode",
     "claude-code",
     "ai-tutor",
     "spaced-repetition",

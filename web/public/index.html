@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>Teach Me</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23d97757'/%3E%3Cpath d='M6 13l10-5 10 5-10 5z M10 15v5c0 2 3 3 6 3s6-1 6-3v-5' fill='none' stroke='white' stroke-width='2' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header class="top">
+  <button class="brand" data-nav="home" aria-label="Teach Me home"><span class="logo" aria-hidden="true"></span>Teach Me</button>
+  <span class="crumb" id="crumb"></span>
+  <span class="status" id="status" role="status"></span>
+  <button class="path-toggle" id="path-toggle" aria-controls="side" aria-expanded="false">Your path</button>
+</header>
+<div class="shell">
+  <aside class="side" id="side" aria-label="Your path"></aside>
+  <main class="stage" id="root" tabindex="-1"></main>
+</div>
+<dialog id="confirm">
+  <form method="dialog">
+    <h2 id="confirm-title"></h2>
+    <p id="confirm-text"></p>
+    <div class="actions">
+      <button class="btn warn" value="reset">Reset</button>
+      <button class="link" value="fresh">Reset and write new lessons</button>
+      <button class="link" value="">Cancel</button>
+    </div>
+  </form>
+</dialog>
+<script src="/app.js"></script>
+</body>
+</html>

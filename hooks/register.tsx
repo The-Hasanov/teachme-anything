@@ -6,7 +6,7 @@ export const register: Register = (on, options) => {
   registerLesson(on, options)
 
   on('session.start', async ($, e, next) => {
-    await $.command.register({ name: 'tutor', description: 'Show the Teach Me lesson pane' })
+    await $.command.register({ name: 'tutor', description: 'Open Teach Me in your browser: every course, one click away' })
     await lessonRegister($).catch(() => undefined)
     const started = await next(e)
     await lessonStarted($, e.cwd).catch(() => undefined)
@@ -19,7 +19,7 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
-  on('command.run', { command: 'tutor' }, async $ => (await lessonTutor($)) ?? { text: 'No course here yet. Say "teach me <subject>" to start one.' })
+  on('command.run', { command: 'tutor' }, async $ => lessonTutor($))
 
   on('tool.call', async ($, e, next) => {
     const input = e as unknown as { file_path?: string; notebook_path?: string; command?: string }

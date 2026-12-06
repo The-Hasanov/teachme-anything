@@ -7,7 +7,7 @@ const assert = require('assert');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'teachme-fsrs-'));
 execFileSync('npm', ['i', '--silent', '--prefix', tmp, 'ts-fsrs@4.7.1'], { shell: true, stdio: 'ignore' });
 const bundle = path.join(tmp, 'fsrs.cjs');
-execFileSync('npx', ['-y', 'esbuild@0.25.10', path.join(__dirname, '..', '..', 'hooks', 'engine', 'fsrs.ts'), '--bundle', '--platform=node', '--format=cjs', `--outfile=${bundle}`, '--log-level=error'], { shell: true });
+execFileSync('npx', ['-y', 'esbuild@0.25.10', path.join(__dirname, '..', 'hooks', 'engine', 'fsrs.ts'), '--bundle', '--platform=node', '--format=cjs', `--outfile=${bundle}`, '--log-level=error'], { shell: true });
 const mine = require(bundle);
 const ref = require(path.join(tmp, 'node_modules', 'ts-fsrs'));
 
