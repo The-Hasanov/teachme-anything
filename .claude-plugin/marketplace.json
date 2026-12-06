@@ -8,7 +8,7 @@
   "plugins": [
     {
       "name": "teachme-anything",
-      "description": "Learn any technical skill with Claude Code as your teacher: lessons that answer every click instantly, real exercises checked on your machine, mistakes traced to their cause and re-checked later, in VS Code or the terminal.",
+      "description": "Learn any technical skill with Claude Code as your teacher, in your browser, on your Claude Code subscription: every course in one place, lessons that answer every click instantly, real exercises checked on your machine, mistakes traced to their cause and re-checked later.",
       "source": "./",
       "category": "education"
     }

@@ -23,11 +23,3 @@ export type Screen = {
   groups?: { title: string; lines: Line[] }[]
   actions: Action[]
 }
-
-declare module 'claude-code' {
-  interface PluginState {
-    'teachme-anything': {
-      screen: Shaped<Screen | null>
-    }
-  }
-}

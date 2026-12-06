@@ -1,10 +1,10 @@
 # Teach Me Anything
 
-Learn any technical skill with Claude Code as your teacher, in your own editor and terminal.
+Learn any technical skill with Claude Code as your teacher, in your browser.
 
-An AI tutor plugin for [Claude Code](https://claude.com/claude-code). It writes a course on any programming language, tool or codebase for you, gives you hands-on exercises checked by tests on your machine, and uses spaced repetition so mistakes don't come back. Works in VS Code or the terminal.
+An AI tutor plugin for [Claude Code](https://claude.com/claude-code). It writes a course on any programming language, tool or codebase for you, gives you hands-on exercises checked by tests on your machine, and uses spaced repetition so mistakes don't come back. It runs on your Claude Code subscription: no API key, no extra cost.
 
-<img src="docs/lesson.png" width="520" alt="Teach Me Anything lesson in VS Code: a wrong answer, why it is wrong, and a drill to fix it">
+<img src="docs/lesson.png" width="640" alt="Teach Me Anything in the browser: a question answered right, why it is right, and the path of lessons beside it">
 
 ## Quick start
 
@@ -14,32 +14,27 @@ An AI tutor plugin for [Claude Code](https://claude.com/claude-code). It writes 
    /plugin install teachme-anything --marketplace The-Hasanov/teachme-anything
    ```
 
-2. In an empty folder, tell Claude Code: **"teach me &lt;subject&gt;"**, or use one of the [skills](#skills).
+2. Tell Claude Code **"teach me &lt;subject&gt;"**, or type `/tutor`. Your browser opens on Teach Me.
 
-3. Optional, for VS Code: build and install the extension.
+3. From there, everything is a click: Continue, Check, Next. Keep Claude Code open while you learn; it is what writes and checks your lessons.
 
-   ```sh
-   cd extension && npm install && npm run package
-   code --install-extension teachme-anything-0.8.8.vsix
-   ```
+Needs [Node.js](https://nodejs.org) for the page.
 
 ## What you get
 
+- **Every course in one place.** Home lists all your courses. One click continues any of them, or starts a new one.
 - **A course written for you.** No ready-made courses: yours is planned from your answers and re-planned as you go. Finished it? Press **More lessons** for the next ones.
-- **Real practice.** Exercises run on your machine and are checked by tests. Missing tools install in one click.
+- **Real practice, in the page.** Edit the exercise files and run commands right in the lesson. Check runs the tests on your machine. Missing tools install in one click.
 - **Mistakes fixed for good.** A repeated mistake comes back from a new angle until it sticks.
-- **Look back anytime.** Every finished lesson stays one tap away on your path, and every reading on its own Readings page.
+- **Look back anytime.** Every finished lesson stays one click away on your path, and every reading on its own Readings page.
 - **Explore freely.** Read any topic in depth, with no tests: press **Explore** or say "explore &lt;topic&gt;".
 - **Learn a codebase.** In a repo, say "teach me this codebase".
 - **Build with me.** Run `/teachme-anything:build-with-me` to learn by building a project.
-- **Click, don't type.** Buttons and keys for everything. Your place is always kept.
+- **Ask anytime.** Ask Claude Code about the step on screen; it sees what you see and never gives the answer away.
 
-## Modes
+## How it works
 
-| Mode | Needs | The lesson is |
-|---|---|---|
-| VS Code | the extension | a view in the secondary side bar |
-| Terminal | nothing extra | a pane beside the chat |
+Claude Code runs the course: it writes the lessons, checks your answers and runs the exercise tests. The lesson page is served from your own machine at `http://127.0.0.1:4747` while Claude Code is open; only your machine can reach it. Close Claude Code and the page says so; start it again and the page carries on where you were.
 
 ## Skills
 
@@ -53,7 +48,6 @@ Run with `/teachme-anything:<skill>`, or just say what you want.
 | `explain-step` | Explains the current step without giving away the answer |
 | `learning-progress` | Accuracy, first-try rate, hints, time and your learning curve |
 | `strengths-weaknesses` | What you are strong at and what to practise next |
-| `install-vscode` | Builds and installs the VS Code lesson view |
 | `doctor` | Finds why Teach Me is not working and fixes it |
 
 ## Privacy

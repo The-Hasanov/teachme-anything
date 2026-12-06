@@ -4,7 +4,7 @@ import type { ProbeResult } from '../engine/engine'
 import type { Probe } from '../engine/types'
 
 export type Os = 'windows' | 'mac' | 'linux'
-export type Env = { os: Os; shell: string; editor: string; tools: Record<string, string | null>; ms: number }
+export type Env = { os: Os; shell: string; tools: Record<string, string | null>; ms: number }
 
 const TOOLS: Record<string, string[]> = {
   git: ['git', '--version'],
@@ -49,8 +49,8 @@ export async function osOf($: EngineInterface): Promise<Os> {
 
 export async function probeEnv($: EngineInterface): Promise<Env> {
   const t0 = await $.clock.now()
-  const [os, termProgram, vscodePid, shellEnv, comspec] = await Promise.all([
-    osOf($), $.env.get('TERM_PROGRAM'), $.env.get('VSCODE_PID'), $.env.get('SHELL'), $.env.get('ComSpec'),
+  const [os, shellEnv, comspec] = await Promise.all([
+    osOf($), $.env.get('SHELL'), $.env.get('ComSpec'),
   ])
   const probe = () => Promise.all(Object.entries(TOOLS).map(async ([name, argv]) => {
     let r = await run($, argv, undefined, 8000)
@@ -71,7 +71,6 @@ export async function probeEnv($: EngineInterface): Promise<Env> {
   return {
     os,
     shell: shellEnv ? shellEnv.split(/[\\/]/).pop()! : os === 'windows' ? (comspec ? 'PowerShell or cmd' : 'cmd') : 'sh',
-    editor: termProgram === 'vscode' || vscodePid ? 'VS Code' : 'terminal',
     tools: Object.fromEntries(versions),
     ms: (await $.clock.now()) - t0,
   }
@@ -115,10 +114,13 @@ export async function removeLesson($: EngineInterface, path: string, os: Os) {
   await run($, os === 'windows' ? ['cmd', '/d', '/c', 'del', '/q', path.replace(/\//g, '\\')] : ['rm', '-f', path])
 }
 
+// A path inside a folder: relative, never climbing out of it
+export const isInside = (file: string) => !!file && !/(^|[\\/])\.\.([\\/]|$)|^[\\/]|^[A-Za-z]:/.test(file)
+
 export async function runCommand($: EngineInterface, dir: string, cmd: readonly string[]): Promise<{ ok: boolean; out: string }> {
   if (cmd[0] === '@write') {
     const file = cmd[1] ?? ''
-    if (!file || /(^|[\\/])\.\.([\\/]|$)|^[\\/]|^[A-Za-z]:/.test(file)) return { ok: false, out: `bad @write path ${file}` }
+    if (!isInside(file)) return { ok: false, out: `bad @write path ${file}` }
     await $.fs.write(`${dir}/${file}`, cmd[2] ?? '')
     return { ok: true, out: '' }
   }
@@ -133,6 +135,13 @@ export async function scaffold($: EngineInterface, dir: string, cmds: readonly (
     if (!r.ok) return `${cmd.join(' ')}: ${r.out}`
   }
   return undefined
+}
+
+// The workbench's command box: one line in the shell, in the practice folder, output as a terminal would show it
+export async function shell($: EngineInterface, dir: string, command: string, os: Os) {
+  const r = await run($, os === 'windows' ? ['cmd', '/d', '/s', '/c', command] : ['/bin/sh', '-c', command], dir, BUILD_MS)
+  const out = [r.stdout.trimEnd(), r.stderr.trimEnd()].filter(Boolean).join('\n')
+  return { code: r.exitCode, out: out.length > 8000 ? `…${out.slice(-8000)}` : out }
 }
 
 const NO_TESTS_RAN = 'the check ran no tests: the test it names is missing'

@@ -1,4 +1,3 @@
-import { atom, read, update } from 'claude-code'
 
 import * as example from './host/example'
 import type { AgentSpawnArgs, AgentSpawnResult, EngineInterface, Register } from 'claude-code'
@@ -6,7 +5,7 @@ import type { AgentSpawnArgs, AgentSpawnResult, EngineInterface, Register } from
 import { checked, current, dashboard, exploreTopics, level, press, screen, setupDone, snapshot, taught, withProject, lookBack } from './engine/engine'
 import type { Ctx, Out } from './engine/engine'
 import { replay } from './engine/engine'
-import type { Build, Course, Effect, Explore, LogEvent, Line, Phase, Press, ProjectPick, Reading, Requirement, Screen, Segment } from './engine/types'
+import type { Build, Course, Effect, Explore, LogEvent, Phase, Press, ProjectPick, Reading, Requirement, Screen, Segment } from './engine/types'
 import { skillState } from './engine/mastery'
 import { migrate } from './engine/migrate'
 import { milestoneErrors, phaseGaps, planErrors, replanErrors, unclear, unclearReading, untaught, validateCourse, validateProjectPhase, validateReading, validateSegment } from './engine/schema'
@@ -17,30 +16,16 @@ import { DIR, append, hasCourse, ignoreLocal, install, load, newLog, progressMar
 import type { Log } from './host/store'
 import { AUTHOR_MODEL, AUTHOR_PROMPT, DOCTOR_PROMPT, GENERIC_INTAKE, PLAIN_ENGLISH, SETUP_ADAPTERS, authorTask, courseTask, diagnose, extendTask, projectTask, readingTask } from './host/teacher'
 import { verifySegment } from './host/verify'
-import { newVsCode, sendView, tick } from './host/vscode'
-import type { LayoutOp, VsCode } from './host/vscode'
+import { newWeb, openBrowser, sendView, sendWork, start, tick } from './host/web'
+import { doWork } from './host/workbench'
+import type { Work } from './host/workbench'
+import { cards, hash, libraryRoot, remember } from './host/library'
+import type { Web } from './host/web'
 
 const PLUGIN = 'teachme-anything'
-const PANE = 'teach'
-const ACCENT = 'suggestion'
-const BAR_CELLS = 20
-const EIGHTHS = ' ▁▂▃▄▅▆▇█'
-const CURVE_ROWS = 6
-const curveRows = (points: number[]) => {
-  const colWidth = points.length <= 20 ? 3 : 2
-  return Array.from({ length: CURVE_ROWS }, (_, i) => {
-    const row = CURVE_ROWS - 1 - i
-    const axis = i === 0 ? '100 ┤' : row === 0 ? '  0 ┤' : '    │'
-    const bars = points.map(v => EIGHTHS[Math.max(0, Math.min(8, Math.round(v * CURVE_ROWS * 8) - row * 8))]!.repeat(colWidth - 1) + ' ').join('')
-    return { axis, bars }
-  })
-}
-const OUT_ERR = /^(Traceback|\s+File "|\w*(Error|Exception)\b|error[:[]|fatal:|ERROR\b|FAIL\b)/
-const OUT_WARN = /^(warning[:[]|Warning\b|WARN\b|hint:)/i
 const TOOL = (name: string) => `mcp__${PLUGIN}__${name}`
 const OWN_TOOLS = new Set(['start_course', 'snapshot', 'progress', 'submit_segment', 'submit_course', 'build_with_me', 'submit_project', 'explore', 'submit_reading', 'open'].map(TOOL))
 
-const view = atom({ plugin: 'teachme-anything', key: 'screen' } as const, null, { shape: 'screen-1' })
 
 type Session = {
   root: string
@@ -72,8 +57,6 @@ type Session = {
   writer?: { topic: string; agent: string }
   readings?: Record<string, Reading>
   lastProbes?: { id: string; ok: boolean; got: string }[]
-  vscode?: VsCode
-  reveal?: Reveal
   rewrite?: Set<string>
   // Ask: the prompt sent to the agent for this step, the turn that answers it, and its answer
   asking?: { step: string; prompt: string; question?: string; turn?: string; answer?: string }
@@ -86,6 +69,68 @@ type Session = {
 }
 
 let sess: Session | undefined
+let web: Web | undefined
+
+function webFor($: EngineInterface) {
+  web ??= newWeb((p, t) => { void dispatch($, p, t) }, () => {
+    void refresh($)
+    // No course here yet is fine: /tutor opens Home
+    if (web?.wantsOpen && !web.hasOpened) void probeEnvCached($).then(env => web && openBrowser($, web, env.os))
+  }, w => { void work($, w) })
+  return web
+}
+
+// The workbench always works in the practice folder of the step on screen
+async function work($: EngineInterface, w: Work) {
+  const s = sess
+  const dir = s ? practiceDir(s, current(await ctx($))?.seg) : undefined
+  const result = await doWork($, dir, w, s?.os ?? (await probeEnvCached($)).os).catch(err => ({ error: String(err) }))
+  if (web) await sendWork($, web, w.id, result)
+  if (w.op === 'save' || w.op === 'run') void metric($, { kind: 'work', op: w.op, ...(result.error ? { error: true } : {}) })
+}
+
+// The lesson lives in the browser: start its server and open it once per session
+async function showWeb($: EngineInterface, again = false) {
+  const w = webFor($)
+  w.wantsOpen = true
+  const isFound = !!w.ep
+  await start($, w)
+  // The screen drawn before the page was found goes to it now
+  if (!isFound && w.ep && sess) await refresh($)
+  if (w.isUp && (again || !w.hasOpened)) return openBrowser($, w, (await probeEnvCached($)).os)
+  return undefined
+}
+
+// Home: every course, most recent first. Loading them all is slow, so it is sent only when asked for or changed
+async function sendLibrary($: EngineInterface, note?: string) {
+  if (!web) return
+  const all = await cards($, await $.clock.now())
+  await sendView($, web, sess ? screen(await ctx($)) : null, sess ? dashboard(await ctx($)) : undefined, { courses: all, ...(note ? { note } : {}) })
+}
+
+// One course drives the session at a time; a lesson being written belongs to the course that asked for it
+const busyWith = (s: Session) => s.preparing || s.busy || s.writer || s.build?.stage === 'planning'
+
+async function switchTo($: EngineInterface, root: string) {
+  if (sess?.root === root) return refresh($)
+  if (sess && busyWith(sess)) return sendLibrary($, `${sess.course?.subject ?? 'Your course'} is still being written. Switch when it is ready, in about a minute.`)
+  await lessonEnded($)
+  sess = undefined
+  await open($, root)
+  if (sess) await takeLock($, sess)
+}
+
+async function learnNew($: EngineInterface, subject: string) {
+  const base = await libraryRoot($)
+  if (!base) return sendLibrary($, 'Teach Me could not find your home folder to keep new courses in.')
+  const root = `${base}/${courseFolder(subject)}`
+  if (await hasCourse($, root)) return switchTo($, root)
+  if (sess && busyWith(sess)) return sendLibrary($, `${sess.course?.subject ?? 'Your course'} is still being written. Start ${subject} when it is ready, in about a minute.`)
+  await lessonEnded($)
+  sess = undefined
+  await startCourse($, subject, root)
+  if (sess) await takeLock($, sess)
+}
 
 async function deviceOf($: EngineInterface) {
   let id = (await $.store.get('device')) as string | undefined
@@ -105,45 +150,18 @@ const askedHere = (s: Session) => {
 }
 
 // One poller per folder: a second one would keep polling and dispatch every press twice
-type Reveal = Extract<LayoutOp, { op: 'reveal' }>
-
-const vsCodeFor = ($: EngineInterface, root: string) =>
-  sess?.vscode?.root === root ? sess.vscode : newVsCode(root, (p, t) => { void dispatch($, p, t) }, () => { void refresh($, takeReveal()) })
-
-const takeReveal = () => {
-  const reveal = sess?.reveal
-  if (sess) sess.reveal = undefined
-  return reveal
-}
-
-async function openInVsCode($: EngineInterface) {
-  const s = sess
-  if (!s) return
-  const at = current(await ctx($))
-  const dir = practiceDir(s, at?.seg)
-  const reveal: Reveal = { op: 'reveal', ...(dir ? { cwd: dir } : {}), ...(dir && at?.step.open ? { path: `${dir}/${at.step.open}` } : {}) }
-  if (s.vscode?.isUp) return refresh($, reveal)
-  s.reveal = reveal
-  const args = [s.root, ...(reveal.path ? [reveal.path] : [])]
-  const opened = await output($, s.root, s.os === 'windows' ? ['cmd', '/c', 'code', ...args] : ['code', ...args])
-  if (opened.ok) return
-  s.reveal = undefined
-  void $.ui.toast(`VS Code did not open (${opened.err || 'no code command'}). In VS Code, run "Shell Command: Install 'code' command in PATH".`)
-}
-
 const practiceDir = (s: Session, seg?: Segment) => seg?.practice ? `${s.root}/${seg.practice.dir}` : undefined
 
 async function metric($: EngineInterface, m: Record<string, unknown>) {
   if (sess) void append($, sess.metrics, [{ ts: await $.clock.now(), ...m }])
 }
 
-async function refresh($: EngineInterface, layout?: LayoutOp) {
+async function refresh($: EngineInterface) {
   const s = sess
   if (!s) return
   const c = await ctx($)
   const sc = screen(c)
-  await update($, view, () => sc)
-  if (s.vscode) void sendView($, s.vscode, sc, layout, dashboard(c))
+  if (web) void sendView($, web, sc, dashboard(c))
   // Best effort: a button press does not wait for it
   void writePosition($, s, c)
 }
@@ -152,7 +170,10 @@ async function refresh($: EngineInterface, layout?: LayoutOp) {
 // Only in a course folder: Explore or Build with me in an empty one leaves no .teachme/ behind
 const positionPath = (s: Session) => `${s.root}/${DIR}/position.md`
 // Relative to the course folder, the agent's own: the instructions and .teachme/CLAUDE.md say what it is
-const POINTER = `<tchm>${DIR}/position.md</tchm>`
+// The course may live outside the session's folder (opened from Home): then the agent gets absolute paths
+let here: string | undefined
+const teachme = (s: Session) => s.root === here ? DIR : `${s.root}/${DIR}`
+const pointer = (s: Session) => `<tchm>${teachme(s)}/position.md</tchm>`
 async function writePosition($: EngineInterface, s: Session, c: Ctx) {
   if (!s.course || s.passive) return
   const text = snapshot(c)
@@ -177,6 +198,10 @@ async function commit($: EngineInterface, out: Out) {
 const replayOne = (st: Session['state'], e: LogEvent) => replay([e], st)
 
 export async function dispatch($: EngineInterface, p: Press, sentAt?: number) {
+  const action = 'action' in p ? p.action : undefined
+  if (action === 'library') return sendLibrary($)
+  if (action?.startsWith('course:')) return switchTo($, action.slice('course:'.length))
+  if (action?.startsWith('new:') && action.slice(4).trim()) return learnNew($, action.slice(4).trim().slice(0, 80))
   const s = sess
   if (!s) return
   const t0 = await $.clock.now()
@@ -205,14 +230,8 @@ export async function dispatch($: EngineInterface, p: Press, sentAt?: number) {
     const out = press(await ctx($), p)
     s.welcome = false
     await commit($, out)
-    const dir = practiceDir(s, current(await ctx($))?.seg)
-    if (dir) await refresh($, { op: 'terminal', cwd: dir })
   } else {
-    const before = current(await ctx($))?.step.id
     await commit($, press(await ctx($), p))
-    const at = current(await ctx($))
-    const dir = practiceDir(s, at?.seg)
-    if (at && at.step.id !== before && at.step.open && dir) await refresh($, { op: 'practice', path: `${dir}/${at.step.open}` })
   }
   const t1 = await $.clock.now()
   void metric($, { kind: 'press', press: p, ms: t1 - t0, ...(sentAt ? { fromView: t1 - sentAt } : {}) })
@@ -273,7 +292,7 @@ async function ask($: EngineInterface, question?: string) {
   const prompt = [
     question ? `About the Teach Me step "${at.step.title}": ${question}` : `Explain the idea behind the Teach Me step "${at.step.title}" in more depth.`,
     'Follow the explain-step way: never give away an answer the learner has not found yet. Up to 6 short sentences, plain words, no headings.',
-    POINTER,
+    pointer(s),
   ].join('\n\n')
   s.asking = { step: at.step.id, prompt, ...(question ? { question } : {}) }
   await refresh($)
@@ -295,7 +314,7 @@ async function ensurePractice($: EngineInterface, rel: string, segId?: string) {
     if (bad) { $.ui.log(`teachme: adds for ${seg.id} failed: ${bad}`, { to: 'debug' }); void metric($, { kind: 'adds-failed', seg: seg.id }) }
     else await commit($, { events: [{ ts: await $.clock.now(), type: 'added', seg: seg.id }], effects: [] })
   }
-  await refresh($, { op: 'terminal', cwd: dir })
+  await refresh($)
 }
 
 async function restartPractice($: EngineInterface, segs: readonly string[], fresh = false) {
@@ -456,8 +475,7 @@ async function remedy($: EngineInterface, tag: string, skill?: string) {
   }, r => { void metric($, { kind: 'remedy', tag, started: !r.deny }) })
 }
 
-// An agent spawned by the plugin's own code outside a hook (a press handled after its hook returned, the VS Code
-// poller, a timer) runs under the plugin's own origin, and the engine skips all of this plugin's hooks for that
+// An agent spawned by the plugin's own code outside a hook (a press handled after its hook returned, a timer) runs under the plugin's own origin, and the engine skips all of this plugin's hooks for that
 // agent's tool calls: its submit_segment then fails with "no tool.call hook answered this call" (#13). The ends of
 // agents reach us all the same, so each agent is started from the turn.complete hook of a one-line relay agent:
 // a hook frame of the engine's, under which its calls reach our tool.call hooks.
@@ -561,10 +579,11 @@ async function open($: EngineInterface, root: string) {
   sess = {
     root, os: (await probeEnvCached($)).os, course: l.course, segments: l.segments, state: l.state,
     log: newLog(root, device), metrics: newLog(root, device, 'metrics'), welcome: l.state.stage === 'lesson', env: await probeEnvCached($),
-    vscode: vsCodeFor($, root),
   }
+  void remember($, root)
   await readings($, sess)
   await refresh($)
+  await showWeb($)
   // A finished segment whose next one is missing: the author of an earlier session is gone, so write it now
   const done = l.state.done
   if (done && l.course) {
@@ -595,11 +614,11 @@ async function generateCourse($: EngineInterface, subject: string, root: string,
   sess = {
     root, os: env.os, course: provisional, segments: {}, state: replay([]),
     log: newLog(root, device), metrics: newLog(root, device, 'metrics'), welcome: false, env, busy: codebase ? 'Reading the project and writing your course: about 3 minutes.' : 'Writing your course: about a minute.',
-    vscode: vsCodeFor($, root),
   }
   const t0 = await $.clock.now()
+  void remember($, root)
   await commit($, { events: [{ ts: t0, type: 'course', course: id }], effects: [] })
-  await $.ui.open({ id: PANE, title: subject })
+  await showWeb($)
   const tools = Object.entries(env.tools).filter(([, v]) => v).map(([k, v]) => `${k} (${v})`).join(', ')
   const relay = await spawnAgent($, {
     subagentType: `${PLUGIN}:author`, model: AUTHOR_MODEL, description: `Teach Me: a new course on ${subject}`,
@@ -636,11 +655,11 @@ async function openExplore($: EngineInterface, topic?: string) {
   if (!sess) {
     const env = await probeEnvCached($)
     const device = await deviceOf($)
-    sess = { root, os: env.os, segments: {}, state: replay([]), log: newLog(root, device), metrics: newLog(root, device, 'metrics'), welcome: false, env, vscode: vsCodeFor($, root) }
+    sess = { root, os: env.os, segments: {}, state: replay([]), log: newLog(root, device), metrics: newLog(root, device, 'metrics'), welcome: false, env }
   }
   const s = sess
   if (!s.explore) s.explore = exploreHome(s, await readings($, s))
-  await $.ui.open({ id: PANE, title: 'Explore' })
+  await showWeb($)
   if (topic?.trim()) await showTopic($, topic.trim())
   else await refresh($)
   return { ok: true, next: 'The lesson view shows the reading. Say one short line; nothing else to do.' }
@@ -652,7 +671,7 @@ async function openPage($: EngineInterface, input: { page?: string; name?: strin
   if (!s?.course) return { error: 'No Teach Me course in this folder.' }
   const q = (input.name ?? '').trim().toLowerCase()
   const hit = (title: string, id: string) => !!q && (title.toLowerCase().includes(q) || id === q)
-  const shown = async () => { await $.ui.open({ id: PANE, title: s.course!.subject }); await refresh($); return { ok: true, next: 'The lesson view shows it. Say one short line; nothing else to do.' } }
+  const shown = async () => { await showWeb($); await refresh($); return { ok: true, next: 'The lesson view shows it. Say one short line; nothing else to do.' } }
   s.peek = undefined
   s.progress = input.page === 'progress'
   s.shelf = input.page === 'readings'
@@ -689,6 +708,14 @@ async function showSection($: EngineInterface, r: Reading, section: number) {
 }
 
 const slug = (t: string) => t.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60)
+
+// One folder per subject: "C++", "C#" and "C" all slug to "c", and "日本語" to nothing, so a name the slug changed gets a hash of the subject
+export function courseFolder(subject: string) {
+  const name = subject.trim().toLowerCase()
+  const s = slug(name)
+  if (s === name.replace(/\s+/g, '-')) return s
+  return `${s || 'course'}-${hash(name)}`
+}
 
 // An existing reading reopens where it was left in this session; one read before opens on its contents, so the
 // learner picks the section (never dropped into new material and counted as read); a new topic is written first
@@ -794,11 +821,11 @@ async function buildWithMe($: EngineInterface, a: { suggestions?: ProjectPick[];
   if (!sess) {
     const env = await probeEnvCached($)
     const device = await deviceOf($)
-    sess = { root, os: env.os, segments: {}, state: replay([]), log: newLog(root, device), metrics: newLog(root, device, 'metrics'), welcome: false, env, vscode: vsCodeFor($, root) }
+    sess = { root, os: env.os, segments: {}, state: replay([]), log: newLog(root, device), metrics: newLog(root, device, 'metrics'), welcome: false, env }
   }
   const suggestions = (Array.isArray(a.suggestions) ? a.suggestions : []).filter(x => typeof x?.title === 'string' && typeof x?.pitch === 'string').slice(0, 4)
   sess.build = { stage: 'pick', suggestions, open: true }
-  await $.ui.open({ id: PANE, title: 'Build with me' })
+  await showWeb($)
   const idea = a.idea?.trim()
   if (idea) await planProject($, { title: idea.slice(0, 120), pitch: idea.slice(0, 300), ...(a.subject ? { subject: a.subject } : {}) })
   else await refresh($)
@@ -907,7 +934,7 @@ async function submitCourse($: EngineInterface, input: { course: unknown }) {
 async function startCourse($: EngineInterface, subject: string, root: string, who: { background?: string; codebase?: boolean } = {}) {
   if (await hasCourse($, root)) {
     if (!sess) await open($, root)
-    return { ok: true, resumed: true, course: sess?.course?.subject, screen: (await read($, view))?.kind }
+    return { ok: true, resumed: true, course: sess?.course?.subject, screen: sess ? screen(await ctx($)).kind : undefined }
   }
   if (sess?.root === root && sess.course && !sess.course.setup.length) return { ok: true, resumed: true, course: sess.course.subject, next: 'The course is being written; the learner answers the intake meanwhile.' }
   if (who.codebase) return generateCourse($, root.split(/[\\/]/).pop() || subject, root, who.background, undefined, true)
@@ -1043,14 +1070,14 @@ export async function lessonEnded($: EngineInterface) {
 }
 
 export async function lessonStarted($: EngineInterface, cwd: string) {
+  here = cwd
   if (!(await hasCourse($, cwd))) await migrateMvp($, cwd)
   if (await hasCourse($, cwd)) {
     await open($, cwd)
     if (sess) await takeLock($, sess)
-    void $.ui.open({ id: PANE, title: sess?.course?.subject ?? 'Teach Me' })
   }
   $.clock.every(10_000, () => heartbeat($))
-  $.clock.every(2000, async () => { if (sess?.vscode) await tick($, sess.vscode) })
+  $.clock.every(2000, async () => { if (web) await tick($, web) })
   // While the next lesson is written, redraw so the seconds count shows it is alive
   $.clock.every(5000, async () => { if (sess?.preparing) await refresh($) })
 }
@@ -1099,34 +1126,35 @@ export function lessonGuard(tool: string, input: { file_path?: string; notebook_
 
 export function lessonSection() {
   if (!sess?.course) return undefined
+  const t = teachme(sess)
+  const practice = sess.root === here ? 'practice/' : `${sess.root}/practice/`
   return {
     id: `${PLUGIN}:lesson`, scope: 'session' as const,
-    text: 'Teach Me course in this folder. The lesson view (engine) runs every step, answer and hint; never repeat its content. ' +
+    text: `Teach Me course: ${sess.course.subject}${sess.root === here ? ', in this folder' : `, in ${sess.root}`}. The lesson view (engine) runs every step, answer and hint; never repeat its content. ` +
       'Answer the learner\'s own question in at most 3 short sentences, no headings or lists. ' + PLAIN_ENGLISH + ' ' +
-      'What they see in the lesson view right now (the step, its code and choices, what they answered, or the reading or screen they have open) is in .teachme/position.md, rewritten by the engine on every change: read it before answering anything about the lesson. ' +
-      `${POINTER} at the end of a message is Teach Me, not the learner: it means that file changed since their last message. ` +
-      'What each file in .teachme/ is: .teachme/CLAUDE.md. ' +
+      `What they see in the lesson view right now (the step, its code and choices, what they answered, or the reading or screen they have open) is in ${t}/position.md, rewritten by the engine on every change: read it before answering anything about the lesson. ` +
+      `${pointer(sess)} at the end of a message is Teach Me, not the learner: it means that file changed since their last message. ` +
+      `What each file in ${t}/ is: ${t}/CLAUDE.md. ` +
       'End by pointing them back to the step in the lesson view. ' +
       'When they want to study a topic in depth or freely, call explore with it instead of explaining at length. ' +
       'Explore readings are optional and never count as taught: when a step needs something no lesson taught them, explain the idea in the chat (never the answer); never send them to a reading for it, and never call a reading a lesson. ' +
       'Whenever you would show them something in the course (a lesson they reached, a reading\'s contents, their path or progress), and whenever they ask to open or see one, call open: the lesson view shows it, instead of you describing it. ' +
-      'Never edit .teachme/ or practice/.',
+      `Never edit ${t}/ or ${practice}.`,
   }
 }
 
 export async function lessonTutor($: EngineInterface) {
-  if (!sess?.course) return undefined
-  await $.ui.open({ id: PANE, title: sess.course.subject })
-  return { text: 'Lesson pane opened.' }
+  const opened = await showWeb($, true)
+  return { text: opened ? `Teach Me opened in your browser: ${opened}` : 'Teach Me is starting in your browser; run /tutor again in a few seconds if it does not open.' }
 }
 
 export async function lessonBandText($: EngineInterface): Promise<string | undefined> {
-  if (!sess?.course || !(await read($, view))) return undefined
+  if (!sess?.course) return undefined
   const c = await ctx($)
   const at = current(c)
   const where = at ? ` · ${at.seg.title} ${at.index + 1}/${at.seg.steps.length}` : ` · ${c.state.stage}`
   if (sess.passive) return `Teach Me · ${sess.course.subject} · a newer Claude Code session has this course open`
-  return `Teach Me · ${sess.course.subject}${where}${sess.vscode?.isUp ? ' · VS Code ●' : sess.vscode?.isElsewhere ? ' · VS Code shows a newer Claude Code session' : ''}`
+  return `Teach Me · ${sess.course.subject}${where} · in your browser (/tutor)`
 }
 
 export const registerLesson: Register = on => {
@@ -1220,157 +1248,10 @@ export const registerLesson: Register = on => {
     // A session a newer one took over points nowhere: the file is the other session's
     if (sess.passive || sess.position === sess.sentPosition) return next(e)
     sess.sentPosition = sess.position
-    return next({ ...e, text: `${e.text}\n\n${POINTER}` })
-  })
-
-  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const ui = $.ui.resolve(e)
-    const { Box, Text, Button, Markdown, Code } = ui
-    const Input = 'Input' in ui ? ui.Input : undefined
-    const sc = await read($, view)
-    if (!sc) return <Text dimColor>Say "teach me &lt;subject&gt;" to start.</Text>
-    const go = (p: Press) => () => { void dispatch($, p) }
-    const tone = (t?: string) => t === 'right' ? 'success' : t === 'wrong' ? 'warning' : undefined
-    // Only letters can be hotkeys here; Previous (← in the view) takes P when nothing else on the screen does
-    const hotkey = (k?: string) => k === 'left' && !sc.actions.some(a => a.key === 'p') ? 'p' : k && /^[a-z]$/.test(k) ? k : undefined
-    const glyph = { ok: '✓', todo: '○', fail: '⚠', run: '…', now: '●', half: '◐', read: '📖' } as const
-    const markColor = { ok: 'success', todo: undefined, fail: 'warning', run: undefined, now: ACCENT, half: ACCENT, read: undefined } as const
-    const line = (l: Line, key: string) => (
-      <Box key={key} flexDirection="column">
-        {l.action
-          ? <Box flexDirection="row">{l.sub && <Text>  </Text>}<Text color={markColor[l.mark]}>{glyph[l.mark]} </Text><Button key={`line-${l.action}`} plain onPress={go({ action: l.action })}>{l.text}</Button></Box>
-          : <Text color={markColor[l.mark]} dimColor={l.mark === 'todo' || l.mark === 'run'}>{l.sub ? '  ' : ''}{glyph[l.mark]} {l.text}</Text>}
-        {l.detail && <Text dimColor>{l.sub ? '    ' : '  '}{l.detail}</Text>}
-      </Box>
-    )
-    const filled = sc.progress ? Math.round(BAR_CELLS * sc.progress.done / Math.max(1, sc.progress.total)) : 0
-    return (
-      <Box flexDirection="column" gap="sm">
-        {sc.progress && (
-          <Box flexDirection="row" columnGap={1}>
-            {sc.progress.action
-              ? <Button key={`act-${sc.progress.action}`} plain onPress={go({ action: sc.progress.action })}>{sc.progress.label}</Button>
-              : <Text dimColor>{sc.progress.label}</Text>}
-            <Text><Text color={ACCENT}>{'━'.repeat(filled)}</Text><Text dimColor>{'─'.repeat(BAR_CELLS - filled)}</Text></Text>
-          </Box>
-        )}
-        <Box flexDirection="row">
-          <Text color={ACCENT}>▎</Text>
-          <Text bold>{sc.title}</Text>
-        </Box>
-        {sc.body && <Markdown text={sc.body} />}
-        {sc.compare && (
-          <Box flexDirection="column" borderStyle="round" borderColor="subtle" paddingX={1}>
-            <Markdown text={sc.compare.text} />
-            <Text dimColor><Text bold>Where it stops:</Text> {sc.compare.stops}</Text>
-          </Box>
-        )}
-        {sc.code && <Box borderStyle="round" borderColor={ACCENT} paddingX={1}><Code source={sc.code.source} language={sc.code.lang} wrap="wrap" /></Box>}
-        {sc.where && (
-          <Box flexDirection="column">
-            {sc.where.file && <Text dimColor>Edit {sc.where.dir}/{sc.where.file}</Text>}
-            <Text dimColor>In a second terminal: cd {sc.where.dir}</Text>
-          </Box>
-        )}
-        {sc.frame && (
-          <Box flexDirection="column" paddingX={1} borderStyle="round" borderColor={ACCENT}>
-            <Text dimColor>Frame {sc.frame.i + 1} of {sc.frame.n}</Text>
-            {sc.frame.state && <Code source={sc.frame.state} wrap="wrap" />}
-            {sc.frame.code && <Code source={sc.frame.code} wrap="wrap" />}
-            <Text>{sc.frame.note}</Text>
-          </Box>
-        )}
-        {sc.output !== undefined && (
-          <Box flexDirection="column">
-            <Text dimColor>▸ Output</Text>
-            <Box flexDirection="column" paddingX={1} borderStyle="round" borderColor="subtle">
-              {sc.output.split('\n').map((l, i) => <Text key={`out-${i}`} color={OUT_ERR.test(l) ? 'error' : OUT_WARN.test(l) ? 'warning' : undefined}>{l || ' '}</Text>)}
-            </Box>
-          </Box>
-        )}
-        {sc.table && (() => {
-          const t = sc.table
-          const w = t.columns.map((c, k) => Math.max(c.length, ...t.rows.map(r => r.cells[k]!.length + (r.at === k ? 1 : 0))))
-          return (
-            <Box flexDirection="column">
-              <Text dimColor>{t.columns.map((c, k) => c.padEnd(w[k]!)).join('  ')}</Text>
-              {t.rows.map((r, i) => (
-                <Text key={`row-${i}`} color={r.mark === 'right' ? 'success' : r.mark === 'wrong' ? 'warning' : undefined}>
-                  {r.cells.map((c, k) => (r.at === k ? `▸${c}` : c).padEnd(w[k]!)).join('  ')}{r.mark === 'right' ? '  ✓' : r.mark === 'wrong' ? '  ✗' : ''}
-                </Text>
-              ))}
-            </Box>
-          )
-        })()}
-        {sc.built && (
-          <Box flexDirection="column">
-            {sc.built.length === 0 && <Text dimColor>Press the lines in order.</Text>}
-            {sc.built.map((b, i) => <Text key={`built-${i}`} color={b.mark === 'right' ? 'success' : b.mark === 'wrong' ? 'warning' : undefined}>{`${i + 1}. ${b.text}`}{b.mark === 'right' ? '  ✓' : b.mark === 'wrong' ? '  ✗' : ''}</Text>)}
-          </Box>
-        )}
-        {sc.lines?.map((l, i) => line(l, `line-${i}`))}
-        {sc.tiles && (
-          <Box flexDirection="row" flexWrap="wrap" columnGap={1}>
-            {sc.tiles.map(t => (
-              <Box key={`tile-${t.label}`} flexDirection="column" borderStyle="round" borderColor="subtle" paddingX={1} minWidth={18}>
-                <Text bold>{t.value}</Text>
-                <Text dimColor>{t.label}</Text>
-              </Box>
-            ))}
-          </Box>
-        )}
-        {sc.chart && (
-          <Box flexDirection="column">
-            {curveRows(sc.chart.points).map((r, i) => <Text key={`curve-${i}`}><Text dimColor>{r.axis}</Text><Text color={ACCENT}>{r.bars}</Text></Text>)}
-            <Text dimColor>{sc.chart.label}</Text>
-          </Box>
-        )}
-        {sc.groups?.map(g => (
-          <Box key={`group-${g.title}`} flexDirection="column">
-            <Text bold>{g.title}</Text>
-            {g.lines.map((l, i) => line(l, `${g.title}-${i}`))}
-          </Box>
-        ))}
-        {sc.choices?.map(ch => (
-          <Box key={`choice-${ch.n}`} flexDirection="column">
-            {ch.used
-              ? <Text dimColor>✓ {ch.n}  {ch.text}</Text>
-              : ch.mark || sc.choices!.some(x => x.mark) || (sc.result && sc.result.tone !== 'info')
-              ? <Text color={ch.mark === 'right' || ch.mark === 'key' ? 'success' : ch.mark === 'wrong' ? 'warning' : undefined} dimColor={!ch.mark}>{ch.mark === 'right' ? '✓' : ch.mark === 'wrong' ? '✗' : ch.mark === 'key' ? '✓' : ' '} {ch.n}  {ch.text}</Text>
-              : <Button key={`choose-${ch.n}`} {...(ch.n < 10 ? { hotkey: String(ch.n) } : {})} plain onPress={go({ choose: ch.n })}>{`${ch.here ? '▸ ' : ''}${ch.done ? '✓ ' : ''}${ch.text}${ch.here ? ' (here)' : ''}`}</Button>}
-            {ch.code && ch.code.trim() !== ch.text.trim() && <Box paddingX={2}><Code source={ch.code} wrap="wrap" /></Box>}
-            {ch.mark && ch.why && <Text dimColor>    {ch.why}</Text>}
-          </Box>
-        ))}
-        {sc.input && Input && <Input key="intake-text" placeholder={sc.input.placeholder} submitLabel="send" onSubmit={(v: string) => { if (v.trim()) void dispatch($, { text: v }) }} />}
-        {sc.hint && (
-          <Box borderStyle="round" borderColor="subtle" paddingX={1}>
-            <Text><Text bold>Hint {sc.hint.level}.</Text> {sc.hint.text}</Text>
-          </Box>
-        )}
-        {sc.result && (sc.result.tone === 'right' || sc.result.tone === 'wrong'
-          ? <Box borderStyle="round" borderColor={tone(sc.result.tone)} paddingX={1}><Text color={tone(sc.result.tone)}>{sc.result.tone === 'right' ? '✓ ' : '⚠ '}{sc.result.text}</Text></Box>
-          : sc.result.tone === 'wait' ? <Text dimColor>… {sc.result.text}</Text>
-          : <Markdown text={sc.result.text} />)}
-        {(sc.actions.length > 0 || e.surface === 'terminal') && (
-          <Box flexDirection="row" flexWrap="wrap" gap="sm">
-            {sc.actions.map(a => (
-              <Button key={`act-${a.id}`} variant={a.primary ? 'primary' : 'secondary'} {...(hotkey(a.key) ? { hotkey: hotkey(a.key) } : {})} onPress={go({ action: a.id })}>{a.label}</Button>
-            ))}
-            {e.surface === 'terminal' && <Button key="open-vscode" variant="secondary" hotkey="v" onPress={() => { void openInVsCode($) }}>Open in VS Code</Button>}
-          </Box>
-        )}
-        {sc.more && (
-          <Box flexDirection="column">
-            <Text dimColor bold>More</Text>
-            <Markdown text={sc.more} />
-          </Box>
-        )}
-      </Box>
-    )
+    return next({ ...e, text: `${e.text}\n\n${pointer(sess)}` })
   })
 }
 
 export const _session = () => sess
-export const _reset = () => { sess = undefined; envCache = undefined }
+export const _reset = () => { sess = undefined; web = undefined; envCache = undefined }
 export { setupDone, DIR }

@@ -9,8 +9,8 @@ description: >
 
 # Strengths and weaknesses
 
-1. Call `mcp__teachme-anything__progress` (no arguments). It opens the **Progress** screen in the VS Code lesson
-   view and the terminal pane, and returns `Strengths:` and `Weaknesses:` lines.
+1. Call `mcp__teachme-anything__progress` (no arguments). It opens the **Progress** screen in the lesson
+   page in the browser, and returns `Strengths:` and `Weaknesses:` lines.
 2. Reply in at most 4 short lines:
    - **Strong:** up to 2 skills from `Strengths:`, with their share right.
    - **To work on:** up to 2 items from `Weaknesses:`, each in plain words.

@@ -10,8 +10,8 @@ description: >
 
 The numbers come from the learner's own answers, which the engine already logs. Never estimate or invent them.
 
-1. Call `mcp__teachme-anything__progress` (no arguments). It opens the **Progress** screen in the VS Code lesson
-   view and the terminal pane, and returns the same numbers as text.
+1. Call `mcp__teachme-anything__progress` (no arguments). It opens the **Progress** screen in the lesson
+   page in the browser, and returns the same numbers as text.
 2. Reply in at most 3 short sentences:
    - the headline: share right and number of answers;
    - the direction of the curve: first value versus now (better, steady or lower);
